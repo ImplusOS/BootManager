@@ -7,15 +7,15 @@
   ENTRY_POINT                    = UefiMain
 
 [Sources]
-  BootManager/UEFI/BootManager_UEFI.c
-  BootManager/FAT32.c
-  BootManager/BootManager_libc/source/stdlib.c
-  BootManager/BootManager_libc/source/string.c
-  BootManager/Core/ElfLoader.c
-  BootManager/Core/KASLR_RNG.c
+  BootManager/Source/UEFI/BootManager_UEFI.c
+  BootManager/Source/FAT32.c
+  BootManager/Source/BootManager_libc/source/stdlib.c
+  BootManager/Source/BootManager_libc/source/string.c
+  BootManager/Source/Core/ElfLoader.c
+  BootManager/Source/Core/KASLR_RNG.c
 
 [Sources.AARCH64]
-  BootManager/UEFI/AArch64Trampoline.c
+  BootManager/Source/UEFI/AArch64Trampoline.c
 
 [Packages]
   MdePkg/MdePkg.dec

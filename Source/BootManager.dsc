@@ -11,7 +11,7 @@
   MdePkg/MdePkg.dec
 
 [Components]
-  BootManager/BootManager.inf
+  BootManager/Source/BootManager.inf
 
 [LibraryClasses]
   UefiLib|MdePkg/Library/UefiLib/UefiLib.inf
