@@ -12,7 +12,10 @@ typedef unsigned long long EFI_PHYSICAL_ADDRESS;
 
 #endif
 
-#define MAX_LOADED_FILES     16
+/* Keep in sync with Kernel/Source/include/kernel/boot_info.h. 32 covers every
+ * module the image stages today; at 16 the tail of the alphabetical preload
+ * list (VirtIO_Driver.ELF, WiFi_Driver.ELF) was silently dropped. */
+#define MAX_LOADED_FILES     32
 #define LOADED_FILE_NAME_MAX 64
 
 #define BOOT_DRIVE_TYPE_UNKNOWN 0
