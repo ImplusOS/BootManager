@@ -1488,16 +1488,6 @@ EFI_STATUS ExitBootServicesComplete(
     return EFI_SUCCESS;
 }
 
-static inline UINT32 AlphaBlend(UINT32 dst, UINT8 r, UINT8 g, UINT8 b, UINT8 a) {
-    UINT8 dr = (dst >> 16) & 0xFF;
-    UINT8 dg = (dst >> 8)  & 0xFF;
-    UINT8 db = (dst >> 0)  & 0xFF;
-    UINT8 nr = (UINT8)((r * a + dr * (255 - a)) / 255);
-    UINT8 ng = (UINT8)((g * a + dg * (255 - a)) / 255);
-    UINT8 nb = (UINT8)((b * a + db * (255 - a)) / 255);
-    return (0xFF << 24) | ((UINT32)nr << 16) | ((UINT32)ng << 8) | nb;
-}
-
 static BOOLEAN IsFrameBufferDirect(EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop) {
     EFI_GRAPHICS_PIXEL_FORMAT fmt = Gop->Mode->Info->PixelFormat;
     return (fmt == PixelRedGreenBlueReserved8BitPerColor  ||
@@ -1534,60 +1524,135 @@ void FillScreen(EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop, UINT32 Color) {
     }
 }
 
+/*
+ * Draws a 24/32-bpp BMP centred on screen.
+ *
+ * The logo is composited in system RAM against the known Background colour
+ * (the colour the screen was just cleared to) and pushed to the display with
+ * EfiBltBufferToVideo, ideally in a single call. This avoids the two slow
+ * paths the old per-pixel version hit: reading back from the (uncached /
+ * write-combined) framebuffer for every pixel, and one Gop->Blt call per pixel
+ * when the framebuffer is not directly addressable. Blt pixels are always
+ * BGRx, so GOP also takes care of RGB vs BGR framebuffer layouts.
+ */
 static EFI_STATUS DisplayBMPFromBuffer(
     EFI_SYSTEM_TABLE             *ST,
     EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop,
     VOID                         *Buffer,
-    UINTN                         Size
+    UINTN                         Size,
+    UINT32                        Background
 ) {
+    if (Size < sizeof(BMP_FILE_HEADER) + sizeof(BMP_INFO_HEADER)) return EFI_LOAD_ERROR;
+
     BMP_FILE_HEADER *FileHdr = (BMP_FILE_HEADER *)Buffer;
     BMP_INFO_HEADER *InfoHdr = (BMP_INFO_HEADER *)((UINT8 *)Buffer + sizeof(BMP_FILE_HEADER));
-
-    if (Size < sizeof(BMP_FILE_HEADER) + sizeof(BMP_INFO_HEADER)) return EFI_LOAD_ERROR;
     if (FileHdr->bfType != 0x4D42) return EFI_LOAD_ERROR;
 
-    UINT8   *PixelData    = (UINT8 *)Buffer + FileHdr->bfOffBits;
-    UINT32   width        = (UINT32)InfoHdr->biWidth;
     INT32    heightSigned = InfoHdr->biHeight;
-    UINT32   height       = (heightSigned > 0) ? (UINT32)heightSigned : (UINT32)(-heightSigned);
-    BOOLEAN  TopDown      = (heightSigned < 0);
     UINT32   bpp          = InfoHdr->biBitCount;
-
+    if (InfoHdr->biWidth <= 0 || heightSigned == 0) return EFI_LOAD_ERROR;
     if (bpp != 24 && bpp != 32) return EFI_UNSUPPORTED;
 
-    UINT32   ScreenWidth  = Gop->Mode->Info->HorizontalResolution;
-    UINT32   ScreenHeight = Gop->Mode->Info->VerticalResolution;
-    UINT32   StartX       = (ScreenWidth  > width)  ? (ScreenWidth  - width)  / 2 : 0;
-    UINT32   StartY       = (ScreenHeight > height)  ? (ScreenHeight - height) / 2 : 0;
-    UINT32   RowSize      = ((width * (bpp / 8) + 3) & ~3);
-    BOOLEAN  UseDirect    = IsFrameBufferDirect(Gop);
-    UINT32  *FrameBuffer  = UseDirect ? (UINT32 *)Gop->Mode->FrameBufferBase : NULL;
-    UINT32   Pitch        = Gop->Mode->Info->PixelsPerScanLine;
+    UINT32   width   = (UINT32)InfoHdr->biWidth;
+    UINT32   height  = (heightSigned > 0) ? (UINT32)heightSigned : (UINT32)(-(INT64)heightSigned);
+    BOOLEAN  TopDown = (heightSigned < 0);
+    UINT32   Bpp     = bpp / 8;
+    UINT64   RowSize = ((UINT64)width * Bpp + 3) & ~(UINT64)3;
 
-    for (UINT32 y = 0; y < height; y++) {
-        UINT32 srcY = TopDown ? y : (height - 1 - y);
-        UINT8 *Row  = PixelData + srcY * RowSize;
-        for (UINT32 x = 0; x < width; x++) {
-            UINT8 b_val = Row[x * (bpp / 8) + 0];
-            UINT8 g_val = Row[x * (bpp / 8) + 1];
-            UINT8 r_val = Row[x * (bpp / 8) + 2];
-            UINT8 a_val = (bpp == 32) ? Row[x * (bpp / 8) + 3] : 0xFF;
-            if (a_val == 0) continue;
-            if (UseDirect) {
-                UINT32 dstColor = FrameBuffer[(StartY + y) * Pitch + (StartX + x)];
-                FrameBuffer[(StartY + y) * Pitch + (StartX + x)] =
-                    AlphaBlend(dstColor, r_val, g_val, b_val, a_val);
+    if (FileHdr->bfOffBits > Size ||
+        RowSize * height > (UINT64)(Size - FileHdr->bfOffBits))
+        return EFI_LOAD_ERROR;
+    UINT8 *PixelData = (UINT8 *)Buffer + FileHdr->bfOffBits;
+
+    /* Centre on screen; crop symmetrically if the image is larger. */
+    UINT32 ScreenWidth  = Gop->Mode->Info->HorizontalResolution;
+    UINT32 ScreenHeight = Gop->Mode->Info->VerticalResolution;
+    UINT32 DrawW = (width  < ScreenWidth)  ? width  : ScreenWidth;
+    UINT32 DrawH = (height < ScreenHeight) ? height : ScreenHeight;
+    if (DrawW == 0 || DrawH == 0) return EFI_SUCCESS;
+    UINT32 DstX = (ScreenWidth  - DrawW) / 2;
+    UINT32 DstY = (ScreenHeight - DrawH) / 2;
+    UINT32 SrcX = (width  - DrawW) / 2;
+    UINT32 SrcY = (height - DrawH) / 2;
+
+    /* Grab the whole draw area if possible, otherwise fewer rows per Blt. */
+    EFI_GRAPHICS_OUTPUT_BLT_PIXEL *Blt = NULL;
+    UINT32 ChunkRows = DrawH;
+    for (;;) {
+        UINTN Bytes = (UINTN)DrawW * ChunkRows * sizeof(EFI_GRAPHICS_OUTPUT_BLT_PIXEL);
+        if (!EFI_ERROR(uefi_call_wrapper(ST->BootServices->AllocatePool, 3,
+                EfiLoaderData, Bytes, (VOID **)&Blt)) && Blt)
+            break;
+        Blt = NULL;
+        if (ChunkRows == 1) return EFI_OUT_OF_RESOURCES;
+        ChunkRows = (ChunkRows + 1) / 2;
+    }
+
+    const UINT32 bgR = (Background >> 16) & 0xFF;
+    const UINT32 bgG = (Background >> 8)  & 0xFF;
+    const UINT32 bgB =  Background        & 0xFF;
+
+    for (UINT32 y0 = 0; y0 < DrawH; y0 += ChunkRows) {
+        UINT32 rows = (DrawH - y0 < ChunkRows) ? (DrawH - y0) : ChunkRows;
+        EFI_GRAPHICS_OUTPUT_BLT_PIXEL *Out = Blt;
+
+        for (UINT32 r = 0; r < rows; r++) {
+            UINT32 y    = SrcY + y0 + r;
+            UINT32 srcY = TopDown ? y : (height - 1 - y);
+            const UINT8 *Src = PixelData + (UINTN)(srcY * RowSize) + (UINTN)SrcX * Bpp;
+
+            if (Bpp == 3) {
+                for (UINT32 x = 0; x < DrawW; x++, Src += 3, Out++) {
+                    Out->Blue = Src[0]; Out->Green = Src[1]; Out->Red = Src[2];
+                    Out->Reserved = 0;
+                }
             } else {
-                if (a_val == 0xFF) {
-                    EFI_GRAPHICS_OUTPUT_BLT_PIXEL px = { b_val, g_val, r_val, 0 };
-                    uefi_call_wrapper(Gop->Blt, 10, Gop, &px, EfiBltVideoFill,
-                        0, 0, StartX + x, StartY + y, 1, 1, 0);
+                for (UINT32 x = 0; x < DrawW; x++, Src += 4, Out++) {
+                    UINT32 a = Src[3];
+                    if (a == 0xFF) {
+                        Out->Blue = Src[0]; Out->Green = Src[1]; Out->Red = Src[2];
+                    } else if (a == 0) {
+                        Out->Blue = (UINT8)bgB; Out->Green = (UINT8)bgG; Out->Red = (UINT8)bgR;
+                    } else {
+                        UINT32 ia = 255 - a;
+                        Out->Blue  = (UINT8)((Src[0] * a + bgB * ia) / 255);
+                        Out->Green = (UINT8)((Src[1] * a + bgG * ia) / 255);
+                        Out->Red   = (UINT8)((Src[2] * a + bgR * ia) / 255);
+                    }
+                    Out->Reserved = 0;
                 }
             }
         }
+
+        uefi_call_wrapper(Gop->Blt, 10, Gop, Blt, EfiBltBufferToVideo,
+            0, 0, DstX, DstY + y0, DrawW, rows, 0);
     }
+
+    uefi_call_wrapper(ST->BootServices->FreePool, 1, Blt);
     return EFI_SUCCESS;
 }
+
+/*
+ * Draws one line of grey text centred near the bottom of the screen.
+ *
+ * Like DisplayBMPFromBuffer, nothing is read back from video memory and
+ * nothing is drawn per pixel through GOP:
+ *   1. every glyph is rasterised once (repeated ASCII glyphs come from a small
+ *      cache) and max-combined into one 8-bit coverage buffer for the line;
+ *   2. coverage is turned into pixels through a 256-entry colour table that
+ *      blends the text colour with the known Background colour;
+ *   3. the line's bounding box goes to the screen in a single
+ *      EfiBltBufferToVideo call.
+ * The text area must therefore be plain Background (it sits 40 px above the
+ * bottom edge, below the centred logo).
+ */
+#define BOOT_TEXT_GREY 160u
+
+typedef struct {
+    UINT8 *Bitmap;
+    int    X0, Y0, W, H;
+    BOOLEAN Ready;
+} BOOT_GLYPH_CACHE;
 
 void DrawTextGraySmallCenterBottom(
     EFI_SYSTEM_TABLE             *ST,
@@ -1595,9 +1660,11 @@ void DrawTextGraySmallCenterBottom(
     EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop,
     const char                   *Text,
     VOID                         *FontBuffer,
-    UINTN                         FontSize
+    UINTN                         FontSize,
+    UINT32                        Background
 ) {
-    if (!FontBuffer || FontSize == 0) return;
+    (void)Root;
+    if (!FontBuffer || FontSize == 0 || !Text || !Text[0]) return;
 
     stbtt_fontinfo font;
     if (!stbtt_InitFont(&font, (unsigned char *)FontBuffer,
@@ -1605,75 +1672,138 @@ void DrawTextGraySmallCenterBottom(
         return;
     }
 
-    float scale   = stbtt_ScaleForPixelHeight(&font, 26.0f);
-    int   ascent, descent, lineGap;
-    stbtt_GetFontVMetrics(&font, &ascent, &descent, &lineGap);
-    ascent = (int)(ascent * scale);
+    float scale = stbtt_ScaleForPixelHeight(&font, 26.0f);
 
-    int text_width = 0;
-    for (int i = 0; Text[i]; i++) {
-        int advance, lsb;
-        stbtt_GetCodepointHMetrics(&font, Text[i], &advance, &lsb);
-        text_width += (int)(advance * scale);
-        if (Text[i + 1])
-            text_width += (int)(stbtt_GetCodepointKernAdvance(&font, Text[i], Text[i + 1]) * scale);
-    }
+    /* Pass 1: glyph indices, pen positions and the line's ink bounding box
+     * (relative to the start of the baseline). */
+    enum { MAX_CHARS = 256 };
+    int  Glyph[MAX_CHARS];
+    int  PenX[MAX_CHARS];
+    int  Count = 0;
+    int  Pen = 0;
+    int  MinX = 0x7FFFFFFF, MinY = 0x7FFFFFFF, MaxX = -0x7FFFFFFF, MaxY = -0x7FFFFFFF;
 
-    UINT32   ScreenWidth  = Gop->Mode->Info->HorizontalResolution;
-    UINT32   ScreenHeight = Gop->Mode->Info->VerticalResolution;
-    UINT32   Pitch        = Gop->Mode->Info->PixelsPerScanLine;
-    UINT32  *FrameBuffer  = IsFrameBufferDirect(Gop) ? (UINT32 *)Gop->Mode->FrameBufferBase : NULL;
-    BOOLEAN  UseDirect    = (FrameBuffer != NULL);
-
-    int start_x = ((int)ScreenWidth - text_width) / 2;
-    int start_y = (int)ScreenHeight - 40 - ascent;
-    int x       = start_x;
-
-    for (int i = 0; Text[i]; i++) {
+    for (int i = 0; Text[i] && Count < MAX_CHARS; i++, Count++) {
+        int g = stbtt_FindGlyphIndex(&font, (unsigned char)Text[i]);
         int advance, lsb, x0, y0, x1, y1;
-        stbtt_GetCodepointHMetrics(&font, Text[i], &advance, &lsb);
-        stbtt_GetCodepointBitmapBox(&font, Text[i], scale, scale, &x0, &y0, &x1, &y1);
+        stbtt_GetGlyphHMetrics(&font, g, &advance, &lsb);
+        stbtt_GetGlyphBitmapBox(&font, g, scale, scale, &x0, &y0, &x1, &y1);
+        Glyph[Count] = g;
+        PenX[Count]  = Pen;
+        if (x1 > x0 && y1 > y0) {
+            if (Pen + x0 < MinX) MinX = Pen + x0;
+            if (Pen + x1 > MaxX) MaxX = Pen + x1;
+            if (y0 < MinY) MinY = y0;
+            if (y1 > MaxY) MaxY = y1;
+        }
+        Pen += (int)(advance * scale);
+        if (Text[i + 1]) {
+            int g2 = stbtt_FindGlyphIndex(&font, (unsigned char)Text[i + 1]);
+            Pen += (int)(stbtt_GetGlyphKernAdvance(&font, g, g2) * scale);
+        }
+    }
+    if (MaxX <= MinX || MaxY <= MinY) return;   /* nothing visible */
 
-        int char_width  = x1 - x0;
-        int char_height = y1 - y0;
+    int TextWidth = Pen;
+    int BoxW = MaxX - MinX;
+    int BoxH = MaxY - MinY;
 
-        if (char_width > 0 && char_height > 0) {
-            UINT8      *bitmap = NULL;
-            EFI_STATUS  Status = uefi_call_wrapper(ST->BootServices->AllocatePool, 3,
-                EfiLoaderData, (UINTN)(char_width * char_height), (VOID **)&bitmap);
-            if (!EFI_ERROR(Status)) {
-                stbtt_MakeCodepointBitmap(&font, bitmap,
-                    char_width, char_height, char_width, scale, scale, Text[i]);
+    UINT32 ScreenWidth  = Gop->Mode->Info->HorizontalResolution;
+    UINT32 ScreenHeight = Gop->Mode->Info->VerticalResolution;
+    int    BaseX = ((int)ScreenWidth - TextWidth) / 2;   /* pen origin   */
+    int    BaseY = (int)ScreenHeight - 40;               /* baseline     */
 
-                for (int yy = 0; yy < char_height; yy++) {
-                    for (int xx = 0; xx < char_width; xx++) {
-                        UINT8 alpha  = bitmap[yy * char_width + xx];
-                        if (alpha == 0) continue;
-                        int draw_x = x + x0 + xx;
-                        int draw_y = start_y + ascent + y0 + yy;
-                        if (draw_x < 0 || draw_x >= (int)ScreenWidth  ||
-                            draw_y < 0 || draw_y >= (int)ScreenHeight) continue;
+    /* Visible part of the box on screen. */
+    int ScrX0 = BaseX + MinX, ScrY0 = BaseY + MinY;
+    int ScrX1 = ScrX0 + BoxW, ScrY1 = ScrY0 + BoxH;
+    int ClipX0 = ScrX0 < 0 ? 0 : ScrX0;
+    int ClipY0 = ScrY0 < 0 ? 0 : ScrY0;
+    int ClipX1 = ScrX1 > (int)ScreenWidth  ? (int)ScreenWidth  : ScrX1;
+    int ClipY1 = ScrY1 > (int)ScreenHeight ? (int)ScreenHeight : ScrY1;
+    if (ClipX1 <= ClipX0 || ClipY1 <= ClipY0) return;
 
-                        if (UseDirect) {
-                            UINT32 dstColor = FrameBuffer[draw_y * (int)Pitch + draw_x];
-                            FrameBuffer[draw_y * (int)Pitch + draw_x] =
-                                AlphaBlend(dstColor, 160, 160, 160, alpha);
-                        } else {
-                            UINT8 blended = (UINT8)((160 * alpha) / 255);
-                            EFI_GRAPHICS_OUTPUT_BLT_PIXEL px = { blended, blended, blended, 0 };
-                            uefi_call_wrapper(Gop->Blt, 10, Gop, &px, EfiBltVideoFill,
-                                0, 0, (UINTN)draw_x, (UINTN)draw_y, 1, 1, 0);
-                        }
-                    }
-                }
-                uefi_call_wrapper(ST->BootServices->FreePool, 1, bitmap);
+    UINT8 *Cov = NULL;
+    EFI_GRAPHICS_OUTPUT_BLT_PIXEL *Blt = NULL;
+    UINTN CovBytes = (UINTN)BoxW * (UINTN)BoxH;
+    UINTN BltCount = (UINTN)(ClipX1 - ClipX0) * (UINTN)(ClipY1 - ClipY0);
+    if (EFI_ERROR(uefi_call_wrapper(ST->BootServices->AllocatePool, 3,
+            EfiLoaderData, CovBytes, (VOID **)&Cov)) || !Cov)
+        return;
+    if (EFI_ERROR(uefi_call_wrapper(ST->BootServices->AllocatePool, 3,
+            EfiLoaderData, BltCount * sizeof(*Blt), (VOID **)&Blt)) || !Blt) {
+        uefi_call_wrapper(ST->BootServices->FreePool, 1, Cov);
+        return;
+    }
+    uefi_call_wrapper(ST->BootServices->SetMem, 3, Cov, CovBytes, 0);
+
+    /* Pass 2: rasterise into the coverage buffer. */
+    BOOT_GLYPH_CACHE Cache[128];
+    uefi_call_wrapper(ST->BootServices->SetMem, 3, Cache, sizeof(Cache), 0);
+
+    for (int i = 0; i < Count; i++) {
+        unsigned char ch = (unsigned char)Text[i];
+        BOOT_GLYPH_CACHE  Tmp = {0};
+        BOOT_GLYPH_CACHE *G   = (ch < 128) ? &Cache[ch] : &Tmp;
+
+        if (!G->Ready) {
+            int x0, y0, x1, y1;
+            stbtt_GetGlyphBitmapBox(&font, Glyph[i], scale, scale, &x0, &y0, &x1, &y1);
+            G->X0 = x0; G->Y0 = y0; G->W = x1 - x0; G->H = y1 - y0;
+            G->Ready = TRUE;
+            if (G->W > 0 && G->H > 0 &&
+                !EFI_ERROR(uefi_call_wrapper(ST->BootServices->AllocatePool, 3,
+                    EfiLoaderData, (UINTN)(G->W * G->H), (VOID **)&G->Bitmap)) && G->Bitmap) {
+                stbtt_MakeGlyphBitmap(&font, G->Bitmap, G->W, G->H, G->W,
+                                      scale, scale, Glyph[i]);
+            } else {
+                G->Bitmap = NULL;
             }
         }
-
-        x += (int)(advance * scale);
-        if (Text[i + 1])
-            x += (int)(stbtt_GetCodepointKernAdvance(&font, Text[i], Text[i + 1]) * scale);
+        if (G->Bitmap) {
+            int ox = PenX[i] + G->X0 - MinX;
+            int oy = G->Y0 - MinY;
+            for (int yy = 0; yy < G->H; yy++) {
+                const UINT8 *Src = G->Bitmap + yy * G->W;
+                UINT8       *Dst = Cov + (oy + yy) * BoxW + ox;
+                for (int xx = 0; xx < G->W; xx++)
+                    if (Src[xx] > Dst[xx]) Dst[xx] = Src[xx];
+            }
+        }
+        if (G == &Tmp && Tmp.Bitmap)
+            uefi_call_wrapper(ST->BootServices->FreePool, 1, Tmp.Bitmap);
     }
+    for (int c = 0; c < 128; c++)
+        if (Cache[c].Bitmap)
+            uefi_call_wrapper(ST->BootServices->FreePool, 1, Cache[c].Bitmap);
+
+    /* Coverage -> pixel lookup table (text colour over Background). */
+    EFI_GRAPHICS_OUTPUT_BLT_PIXEL Lut[256];
+    {
+        UINT32 bgR = (Background >> 16) & 0xFF;
+        UINT32 bgG = (Background >> 8)  & 0xFF;
+        UINT32 bgB =  Background        & 0xFF;
+        for (UINT32 a = 0; a < 256; a++) {
+            UINT32 ia = 255 - a;
+            Lut[a].Red      = (UINT8)((BOOT_TEXT_GREY * a + bgR * ia) / 255);
+            Lut[a].Green    = (UINT8)((BOOT_TEXT_GREY * a + bgG * ia) / 255);
+            Lut[a].Blue     = (UINT8)((BOOT_TEXT_GREY * a + bgB * ia) / 255);
+            Lut[a].Reserved = 0;
+        }
+    }
+
+    EFI_GRAPHICS_OUTPUT_BLT_PIXEL *Out = Blt;
+    for (int y = ClipY0; y < ClipY1; y++) {
+        const UINT8 *Row = Cov + (y - ScrY0) * BoxW + (ClipX0 - ScrX0);
+        for (int x = ClipX0; x < ClipX1; x++)
+            *Out++ = Lut[*Row++];
+    }
+
+    uefi_call_wrapper(Gop->Blt, 10, Gop, Blt, EfiBltBufferToVideo,
+        0, 0, (UINTN)ClipX0, (UINTN)ClipY0,
+        (UINTN)(ClipX1 - ClipX0), (UINTN)(ClipY1 - ClipY0), 0);
+
+    uefi_call_wrapper(ST->BootServices->FreePool, 1, Blt);
+    uefi_call_wrapper(ST->BootServices->FreePool, 1, Cov);
 }
 
 #if defined(__aarch64__)
@@ -1728,7 +1858,8 @@ EFI_STATUS EFIAPI UefiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *ST) {
         &gEfiGraphicsOutputProtocolGuid, NULL, (VOID **)&Gop);
     if (EFI_ERROR(Status) || !Gop) return Status;
 
-    FillScreen(Gop, 0x000000);
+    const UINT32 BootBackground = 0x000000;
+    FillScreen(Gop, BootBackground);
 
     VOID  *FontBuffer = NULL;
     UINTN  FontSize   = 0;
@@ -1756,7 +1887,7 @@ EFI_STATUS EFIAPI UefiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *ST) {
         }
 
         if (loaded && BmpBuf) {
-            DisplayBMPFromBuffer(ST, Gop, BmpBuf, BmpSize);
+            DisplayBMPFromBuffer(ST, Gop, BmpBuf, BmpSize, BootBackground);
             uefi_call_wrapper(ST->BootServices->FreePool, 1, BmpBuf);
         }
     }
@@ -1791,7 +1922,7 @@ EFI_STATUS EFIAPI UefiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *ST) {
     AppendString(DisplayText, (Handoff && Handoff->ProductName[0]) ? Handoff->ProductName : "Unknown");
 
     if (FontBuffer && FontSize > 0) {
-        DrawTextGraySmallCenterBottom(ST, NULL, Gop, DisplayText, FontBuffer, FontSize);
+        DrawTextGraySmallCenterBottom(ST, NULL, Gop, DisplayText, FontBuffer, FontSize, BootBackground);
     }
 
     BootInfo.FontDataAddress = (uint64_t)(UINTN)FontBuffer;

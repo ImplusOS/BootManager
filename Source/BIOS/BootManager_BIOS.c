@@ -703,16 +703,6 @@ typedef struct {
 } BMP_INFO_HEADER;
 #pragma pack(pop)
 
-static inline uint32_t AlphaBlend(uint32_t dst, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
-    uint8_t dr = (dst >> 16) & 0xFF;
-    uint8_t dg = (dst >> 8)  & 0xFF;
-    uint8_t db = (dst >> 0)  & 0xFF;
-    uint8_t nr = (uint8_t)((r * a + dr * (255 - a)) / 255);
-    uint8_t ng = (uint8_t)((g * a + dg * (255 - a)) / 255);
-    uint8_t nb = (uint8_t)((b * a + db * (255 - a)) / 255);
-    return (0xFF << 24) | ((uint32_t)nr << 16) | ((uint32_t)ng << 8) | nb;
-}
-
 static void FillScreen(uint32_t Color) {
     if (!g_boot_info.FrameBufferBase) return;
     uint32_t *FrameBuffer = (uint32_t *)(uintptr_t)g_boot_info.FrameBufferBase;
@@ -724,59 +714,112 @@ static void FillScreen(uint32_t Color) {
             FrameBuffer[y * Pitch + x] = Color;
 }
 
-static void DisplayBMP(BIOS_FAT32 *fs) {
-    if (!g_boot_info.FrameBufferBase) return;
-    
-    FAT32_DIR_ENTRY entry;
-    if (fat32_find_path(fs, "/BootManager/Resource/Images/BootLogo.bmp", &entry) != 0) return;
-    
-    uint32_t size = entry.FileSize;
-    void *Buffer = bios_malloc(size);
-    if (!Buffer) return;
-    
-    if (fat32_read_entry_to(fs, &entry, Buffer, NULL) != 0) return;
-    
-    BMP_FILE_HEADER *FileHdr = (BMP_FILE_HEADER *)Buffer;
-    BMP_INFO_HEADER *InfoHdr = (BMP_INFO_HEADER *)((uint8_t *)Buffer + sizeof(BMP_FILE_HEADER));
+/*
+ * Draws a 24/32-bpp BMP centred on screen, blending translucent pixels against
+ * the known Background colour (what FillScreen just painted) instead of
+ * reading the framebuffer back: VRAM reads are uncached and were the dominant
+ * cost of the old per-pixel version. Each output row is written sequentially.
+ */
+static void DrawBMPBuffer(const void *Buffer, uint32_t Size, uint32_t Background) {
+    if (!g_boot_info.FrameBufferBase || !Buffer) return;
+    if (Size < sizeof(BMP_FILE_HEADER) + sizeof(BMP_INFO_HEADER)) return;
 
+    const BMP_FILE_HEADER *FileHdr = (const BMP_FILE_HEADER *)Buffer;
+    const BMP_INFO_HEADER *InfoHdr =
+        (const BMP_INFO_HEADER *)((const uint8_t *)Buffer + sizeof(BMP_FILE_HEADER));
     if (FileHdr->bfType != 0x4D42) return;
 
-    uint8_t *PixelData = (uint8_t *)Buffer + FileHdr->bfOffBits;
-    uint32_t width = (uint32_t)InfoHdr->biWidth;
-    int32_t heightSigned = InfoHdr->biHeight;
-    uint32_t height = (heightSigned > 0) ? (uint32_t)heightSigned : (uint32_t)(-heightSigned);
-    int TopDown = (heightSigned < 0);
-    uint32_t bpp = InfoHdr->biBitCount;
-
+    int32_t  heightSigned = InfoHdr->biHeight;
+    uint32_t bpp          = InfoHdr->biBitCount;
+    if (InfoHdr->biWidth <= 0 || heightSigned == 0) return;
     if (bpp != 24 && bpp != 32) return;
 
-    uint32_t ScreenWidth = g_boot_info.HorizontalResolution;
+    uint32_t width   = (uint32_t)InfoHdr->biWidth;
+    uint32_t height  = (heightSigned > 0) ? (uint32_t)heightSigned : (uint32_t)(-(int64_t)heightSigned);
+    int      TopDown = (heightSigned < 0);
+    uint32_t Bpp     = bpp / 8;
+    uint64_t RowSize = ((uint64_t)width * Bpp + 3) & ~(uint64_t)3;
+
+    if (FileHdr->bfOffBits > Size ||
+        RowSize * height > (uint64_t)(Size - FileHdr->bfOffBits))
+        return;
+    const uint8_t *PixelData = (const uint8_t *)Buffer + FileHdr->bfOffBits;
+
+    uint32_t ScreenWidth  = g_boot_info.HorizontalResolution;
     uint32_t ScreenHeight = g_boot_info.VerticalResolution;
-    uint32_t StartX = (ScreenWidth > width) ? (ScreenWidth - width) / 2 : 0;
-    uint32_t StartY = (ScreenHeight > height) ? (ScreenHeight - height) / 2 : 0;
-    uint32_t RowSize = ((width * (bpp / 8) + 3) & ~3u);
+    uint32_t DrawW = (width  < ScreenWidth)  ? width  : ScreenWidth;
+    uint32_t DrawH = (height < ScreenHeight) ? height : ScreenHeight;
+    uint32_t DstX  = (ScreenWidth  - DrawW) / 2;
+    uint32_t DstY  = (ScreenHeight - DrawH) / 2;
+    uint32_t SrcX  = (width  - DrawW) / 2;
+    uint32_t SrcY  = (height - DrawH) / 2;
 
     uint32_t *FrameBuffer = (uint32_t *)(uintptr_t)g_boot_info.FrameBufferBase;
-    uint32_t Pitch = g_boot_info.PixelsPerScanLine;
+    uint32_t  Pitch       = g_boot_info.PixelsPerScanLine;
 
-    for (uint32_t y = 0; y < height; y++) {
+    const uint32_t bgR = (Background >> 16) & 0xFF;
+    const uint32_t bgG = (Background >> 8)  & 0xFF;
+    const uint32_t bgB =  Background        & 0xFF;
+
+    for (uint32_t r = 0; r < DrawH; r++) {
+        uint32_t y    = SrcY + r;
         uint32_t srcY = TopDown ? y : (height - 1 - y);
-        uint8_t *Row = PixelData + srcY * RowSize;
-        for (uint32_t x = 0; x < width; x++) {
-            uint8_t b_val = Row[x * (bpp / 8) + 0];
-            uint8_t g_val = Row[x * (bpp / 8) + 1];
-            uint8_t r_val = Row[x * (bpp / 8) + 2];
-            uint8_t a_val = (bpp == 32) ? Row[x * (bpp / 8) + 3] : 0xFF;
-            if (a_val == 0) continue;
+        const uint8_t *Src = PixelData + (uintptr_t)(srcY * RowSize) + (uintptr_t)SrcX * Bpp;
+        uint32_t *Dst = FrameBuffer + (uintptr_t)(DstY + r) * Pitch + DstX;
 
-            uint32_t dstColor = FrameBuffer[(StartY + y) * Pitch + (StartX + x)];
-            FrameBuffer[(StartY + y) * Pitch + (StartX + x)] = AlphaBlend(dstColor, r_val, g_val, b_val, a_val);
+        if (Bpp == 3) {
+            for (uint32_t x = 0; x < DrawW; x++, Src += 3)
+                Dst[x] = 0xFF000000u | ((uint32_t)Src[2] << 16) | ((uint32_t)Src[1] << 8) | Src[0];
+        } else {
+            for (uint32_t x = 0; x < DrawW; x++, Src += 4) {
+                uint32_t a = Src[3];
+                if (a == 0) continue;               /* already Background */
+                uint32_t cr = Src[2], cg = Src[1], cb = Src[0];
+                if (a != 0xFF) {
+                    uint32_t ia = 255 - a;
+                    cr = (cr * a + bgR * ia) / 255;
+                    cg = (cg * a + bgG * ia) / 255;
+                    cb = (cb * a + bgB * ia) / 255;
+                }
+                Dst[x] = 0xFF000000u | (cr << 16) | (cg << 8) | cb;
+            }
         }
     }
 }
 
-static void DrawTextGraySmallCenterBottom(const char *Text, void *FontBuffer, uint32_t FontSize) {
-    if (!FontBuffer || FontSize == 0 || !g_boot_info.FrameBufferBase) return;
+static void DisplayBMP(BIOS_FAT32 *fs, uint32_t Background) {
+    if (!g_boot_info.FrameBufferBase) return;
+
+    FAT32_DIR_ENTRY entry;
+    if (fat32_find_path(fs, "/BootManager/Resource/Images/BootLogo.bmp", &entry) != 0) return;
+
+    uint32_t size = entry.FileSize;
+    void *Buffer = bios_malloc(size);
+    if (!Buffer) return;
+
+    if (fat32_read_entry_to(fs, &entry, Buffer, NULL) == 0)
+        DrawBMPBuffer(Buffer, size, Background);
+    bios_free(Buffer);
+}
+
+/*
+ * Draws one line of grey text centred near the bottom of the screen.
+ * Glyphs are rasterised once each (ASCII glyphs cached) into an 8-bit
+ * coverage buffer, converted through a 256-entry colour table blended against
+ * the known Background colour, and written to the framebuffer row by row.
+ * No framebuffer reads; the text area must be plain Background.
+ */
+#define BOOT_TEXT_GREY 160u
+
+typedef struct {
+    uint8_t *Bitmap;
+    int      X0, Y0, W, H;
+    int      Ready;
+} BOOT_GLYPH_CACHE;
+
+static void DrawTextGraySmallCenterBottom(const char *Text, void *FontBuffer, uint32_t FontSize,
+                                          uint32_t Background) {
+    if (!FontBuffer || FontSize == 0 || !Text || !Text[0] || !g_boot_info.FrameBufferBase) return;
 
     stbtt_fontinfo font;
     if (!stbtt_InitFont(&font, (unsigned char *)FontBuffer, stbtt_GetFontOffsetForIndex((unsigned char *)FontBuffer, 0))) {
@@ -784,60 +827,111 @@ static void DrawTextGraySmallCenterBottom(const char *Text, void *FontBuffer, ui
     }
 
     float scale = stbtt_ScaleForPixelHeight(&font, 26.0f);
-    int ascent, descent, lineGap;
-    stbtt_GetFontVMetrics(&font, &ascent, &descent, &lineGap);
-    ascent = (int)(ascent * scale);
 
-    int text_width = 0;
-    for (int i = 0; Text[i]; i++) {
-        int advance, lsb;
-        stbtt_GetCodepointHMetrics(&font, Text[i], &advance, &lsb);
-        text_width += (int)(advance * scale);
-        if (Text[i + 1])
-            text_width += (int)(stbtt_GetCodepointKernAdvance(&font, Text[i], Text[i + 1]) * scale);
+    enum { MAX_CHARS = 256 };
+    int Glyph[MAX_CHARS];
+    int PenX[MAX_CHARS];
+    int Count = 0;
+    int Pen = 0;
+    int MinX = 0x7FFFFFFF, MinY = 0x7FFFFFFF, MaxX = -0x7FFFFFFF, MaxY = -0x7FFFFFFF;
+
+    for (int i = 0; Text[i] && Count < MAX_CHARS; i++, Count++) {
+        int g = stbtt_FindGlyphIndex(&font, (unsigned char)Text[i]);
+        int advance, lsb, x0, y0, x1, y1;
+        stbtt_GetGlyphHMetrics(&font, g, &advance, &lsb);
+        stbtt_GetGlyphBitmapBox(&font, g, scale, scale, &x0, &y0, &x1, &y1);
+        Glyph[Count] = g;
+        PenX[Count]  = Pen;
+        if (x1 > x0 && y1 > y0) {
+            if (Pen + x0 < MinX) MinX = Pen + x0;
+            if (Pen + x1 > MaxX) MaxX = Pen + x1;
+            if (y0 < MinY) MinY = y0;
+            if (y1 > MaxY) MaxY = y1;
+        }
+        Pen += (int)(advance * scale);
+        if (Text[i + 1]) {
+            int g2 = stbtt_FindGlyphIndex(&font, (unsigned char)Text[i + 1]);
+            Pen += (int)(stbtt_GetGlyphKernAdvance(&font, g, g2) * scale);
+        }
     }
+    if (MaxX <= MinX || MaxY <= MinY) return;
 
-    uint32_t ScreenWidth = g_boot_info.HorizontalResolution;
+    int BoxW = MaxX - MinX;
+    int BoxH = MaxY - MinY;
+
+    uint32_t ScreenWidth  = g_boot_info.HorizontalResolution;
     uint32_t ScreenHeight = g_boot_info.VerticalResolution;
-    uint32_t Pitch = g_boot_info.PixelsPerScanLine;
+    uint32_t Pitch        = g_boot_info.PixelsPerScanLine;
     uint32_t *FrameBuffer = (uint32_t *)(uintptr_t)g_boot_info.FrameBufferBase;
 
-    int start_x = ((int)ScreenWidth - text_width) / 2;
-    int start_y = (int)ScreenHeight - 40 - ascent;
-    int x = start_x;
+    int BaseX = ((int)ScreenWidth - Pen) / 2;
+    int BaseY = (int)ScreenHeight - 40;
 
-    for (int i = 0; Text[i]; i++) {
-        int advance, lsb, x0, y0, x1, y1;
-        stbtt_GetCodepointHMetrics(&font, Text[i], &advance, &lsb);
-        stbtt_GetCodepointBitmapBox(&font, Text[i], scale, scale, &x0, &y0, &x1, &y1);
+    int ScrX0 = BaseX + MinX, ScrY0 = BaseY + MinY;
+    int ScrX1 = ScrX0 + BoxW, ScrY1 = ScrY0 + BoxH;
+    int ClipX0 = ScrX0 < 0 ? 0 : ScrX0;
+    int ClipY0 = ScrY0 < 0 ? 0 : ScrY0;
+    int ClipX1 = ScrX1 > (int)ScreenWidth  ? (int)ScreenWidth  : ScrX1;
+    int ClipY1 = ScrY1 > (int)ScreenHeight ? (int)ScreenHeight : ScrY1;
+    if (ClipX1 <= ClipX0 || ClipY1 <= ClipY0) return;
 
-        int char_width = x1 - x0;
-        int char_height = y1 - y0;
+    size_t CovBytes = (size_t)BoxW * (size_t)BoxH;
+    uint8_t *Cov = bios_malloc(CovBytes);
+    if (!Cov) return;
+    for (size_t k = 0; k < CovBytes; k++) Cov[k] = 0;
 
-        if (char_width > 0 && char_height > 0) {
-            uint8_t *bitmap = bios_malloc((size_t)(char_width * char_height));
-            if (bitmap) {
-                stbtt_MakeCodepointBitmap(&font, bitmap, char_width, char_height, char_width, scale, scale, Text[i]);
+    BOOT_GLYPH_CACHE Cache[128];
+    for (int c = 0; c < 128; c++) { Cache[c].Bitmap = NULL; Cache[c].Ready = 0; }
 
-                for (int yy = 0; yy < char_height; yy++) {
-                    for (int xx = 0; xx < char_width; xx++) {
-                        uint8_t alpha = bitmap[yy * char_width + xx];
-                        if (alpha == 0) continue;
-                        int draw_x = x + x0 + xx;
-                        int draw_y = start_y + ascent + y0 + yy;
-                        if (draw_x < 0 || draw_x >= (int)ScreenWidth || draw_y < 0 || draw_y >= (int)ScreenHeight) continue;
+    for (int i = 0; i < Count; i++) {
+        unsigned char ch = (unsigned char)Text[i];
+        BOOT_GLYPH_CACHE  Tmp = {0};
+        BOOT_GLYPH_CACHE *G   = (ch < 128) ? &Cache[ch] : &Tmp;
 
-                        uint32_t dstColor = FrameBuffer[draw_y * (int)Pitch + draw_x];
-                        FrameBuffer[draw_y * (int)Pitch + draw_x] = AlphaBlend(dstColor, 160, 160, 160, alpha);
-                    }
-                }
+        if (!G->Ready) {
+            int x0, y0, x1, y1;
+            stbtt_GetGlyphBitmapBox(&font, Glyph[i], scale, scale, &x0, &y0, &x1, &y1);
+            G->X0 = x0; G->Y0 = y0; G->W = x1 - x0; G->H = y1 - y0;
+            G->Ready = 1;
+            G->Bitmap = (G->W > 0 && G->H > 0) ? bios_malloc((size_t)(G->W * G->H)) : NULL;
+            if (G->Bitmap)
+                stbtt_MakeGlyphBitmap(&font, G->Bitmap, G->W, G->H, G->W, scale, scale, Glyph[i]);
+        }
+        if (G->Bitmap) {
+            int ox = PenX[i] + G->X0 - MinX;
+            int oy = G->Y0 - MinY;
+            for (int yy = 0; yy < G->H; yy++) {
+                const uint8_t *Src = G->Bitmap + yy * G->W;
+                uint8_t       *Dst = Cov + (oy + yy) * BoxW + ox;
+                for (int xx = 0; xx < G->W; xx++)
+                    if (Src[xx] > Dst[xx]) Dst[xx] = Src[xx];
             }
         }
-
-        x += (int)(advance * scale);
-        if (Text[i + 1])
-            x += (int)(stbtt_GetCodepointKernAdvance(&font, Text[i], Text[i + 1]) * scale);
+        if (G == &Tmp) bios_free(Tmp.Bitmap);
     }
+    for (int c = 0; c < 128; c++) bios_free(Cache[c].Bitmap);
+
+    uint32_t Lut[256];
+    {
+        uint32_t bgR = (Background >> 16) & 0xFF;
+        uint32_t bgG = (Background >> 8)  & 0xFF;
+        uint32_t bgB =  Background        & 0xFF;
+        for (uint32_t a = 0; a < 256; a++) {
+            uint32_t ia = 255 - a;
+            uint32_t r = (BOOT_TEXT_GREY * a + bgR * ia) / 255;
+            uint32_t g = (BOOT_TEXT_GREY * a + bgG * ia) / 255;
+            uint32_t b = (BOOT_TEXT_GREY * a + bgB * ia) / 255;
+            Lut[a] = 0xFF000000u | (r << 16) | (g << 8) | b;
+        }
+    }
+
+    for (int y = ClipY0; y < ClipY1; y++) {
+        const uint8_t *Row = Cov + (y - ScrY0) * BoxW + (ClipX0 - ScrX0);
+        uint32_t      *Dst = FrameBuffer + (uintptr_t)y * Pitch + (uint32_t)ClipX0;
+        for (int x = ClipX0; x < ClipX1; x++)
+            *Dst++ = Lut[*Row++];
+    }
+    bios_free(Cov);
 }
 
 typedef void (*iso_dir_callback)(BIOS_ISO9660 *fs, const char *name, uint32_t lba, uint32_t size, int is_dir);
@@ -970,51 +1064,21 @@ void bootmanager_bios_main(BIOS_BOOT_PARAMS *params) {
     g_boot_info.AcpiRsdpRevision = 0;
     g_boot_info.BootDriveType = BOOT_DRIVE_TYPE_IDE;
 
-    FillScreen(0x000000);
-    
+    const uint32_t BootBackground = 0x000000;
+    FillScreen(BootBackground);
+
     if (is_iso) {
         uint32_t lba, size;
         if (iso_find_path(&iso_fs, "/BootManager/Resource/Images/BootLogo.bmp", &lba, &size) == 0) {
             void *Buffer = bios_malloc(size);
             if (Buffer) {
-                if (iso_read_file_to(&iso_fs, "/BootManager/Resource/Images/BootLogo.bmp", Buffer, NULL) == 0) {
-                    BMP_FILE_HEADER *FileHdr = (BMP_FILE_HEADER *)Buffer;
-                    BMP_INFO_HEADER *InfoHdr = (BMP_INFO_HEADER *)((uint8_t *)Buffer + sizeof(BMP_FILE_HEADER));
-                    if (FileHdr->bfType == 0x4D42) {
-                        uint8_t *PixelData = (uint8_t *)Buffer + FileHdr->bfOffBits;
-                        uint32_t width = (uint32_t)InfoHdr->biWidth;
-                        int32_t heightSigned = InfoHdr->biHeight;
-                        uint32_t height = (heightSigned > 0) ? (uint32_t)heightSigned : (uint32_t)(-heightSigned);
-                        int TopDown = (heightSigned < 0);
-                        uint32_t bpp = InfoHdr->biBitCount;
-                        if (bpp == 24 || bpp == 32) {
-                            uint32_t ScreenWidth = g_boot_info.HorizontalResolution;
-                            uint32_t ScreenHeight = g_boot_info.VerticalResolution;
-                            uint32_t StartX = (ScreenWidth > width) ? (ScreenWidth - width) / 2 : 0;
-                            uint32_t StartY = (ScreenHeight > height) ? (ScreenHeight - height) / 2 : 0;
-                            uint32_t RowSize = ((width * (bpp / 8) + 3) & ~3u);
-                            uint32_t *FrameBuffer = (uint32_t *)(uintptr_t)g_boot_info.FrameBufferBase;
-                            uint32_t Pitch = g_boot_info.PixelsPerScanLine;
-                            for (uint32_t y = 0; y < height; y++) {
-                                uint32_t srcY = TopDown ? y : (height - 1 - y);
-                                uint8_t *Row = PixelData + srcY * RowSize;
-                                for (uint32_t x = 0; x < width; x++) {
-                                    uint8_t b_val = Row[x * (bpp / 8) + 0];
-                                    uint8_t g_val = Row[x * (bpp / 8) + 1];
-                                    uint8_t r_val = Row[x * (bpp / 8) + 2];
-                                    uint8_t a_val = (bpp == 32) ? Row[x * (bpp / 8) + 3] : 0xFF;
-                                    if (a_val == 0) continue;
-                                    uint32_t dstColor = FrameBuffer[(StartY + y) * Pitch + (StartX + x)];
-                                    FrameBuffer[(StartY + y) * Pitch + (StartX + x)] = AlphaBlend(dstColor, r_val, g_val, b_val, a_val);
-                                }
-                            }
-                        }
-                    }
-                }
+                if (iso_read_file_to(&iso_fs, "/BootManager/Resource/Images/BootLogo.bmp", Buffer, NULL) == 0)
+                    DrawBMPBuffer(Buffer, size, BootBackground);
+                bios_free(Buffer);
             }
         }
     } else {
-        DisplayBMP(&fs);
+        DisplayBMP(&fs, BootBackground);
     }
 
     char DisplayText[256] = {0};
@@ -1046,7 +1110,7 @@ void bootmanager_bios_main(BIOS_BOOT_PARAMS *params) {
     if (font_buffer) {
         g_boot_info.FontDataAddress = (uint64_t)(UINTN)font_buffer;
         g_boot_info.FontDataSize = font_size;
-        DrawTextGraySmallCenterBottom(DisplayText, font_buffer, font_size);
+        DrawTextGraySmallCenterBottom(DisplayText, font_buffer, font_size, BootBackground);
     }
 
     if (is_iso) {
