@@ -1444,6 +1444,42 @@ static EFI_STATUS PreloadDriverModules(
     return EFI_SUCCESS;
 }
 
+/* The firmware clock as Unix seconds (UTC), or 0. The kernel has no driver
+ * for every board's RTC (AArch64 boards put theirs wherever they like), so
+ * this is where its wall clock starts. TimeZone is ignored, as Linux's
+ * rtc-efi does: firmware keeps the clock in UTC. */
+static uint64_t ReadFirmwareWallClock(EFI_SYSTEM_TABLE *ST)
+{
+    EFI_TIME Time;
+    if (ST == NULL || ST->RuntimeServices == NULL ||
+        ST->RuntimeServices->GetTime == NULL) {
+        return 0;
+    }
+    memset(&Time, 0, sizeof(Time));
+    if (EFI_ERROR(uefi_call_wrapper(ST->RuntimeServices->GetTime, 2,
+                                    &Time, NULL))) {
+        return 0;
+    }
+    if (Time.Year < 1970 || Time.Year > 9999 || Time.Month < 1 ||
+        Time.Month > 12 || Time.Day < 1 || Time.Day > 31 ||
+        Time.Hour > 23 || Time.Minute > 59 || Time.Second > 59) {
+        return 0;
+    }
+    /* Days from civil (H. Hinnant), proleptic Gregorian. */
+    int64_t y = (int64_t)Time.Year - (Time.Month <= 2 ? 1 : 0);
+    int64_t era = (y >= 0 ? y : y - 399) / 400;
+    uint64_t yoe = (uint64_t)(y - era * 400);
+    uint64_t mp = (uint64_t)(Time.Month > 2 ? Time.Month - 3 : Time.Month + 9);
+    uint64_t doy = (153u * mp + 2u) / 5u + (uint64_t)Time.Day - 1u;
+    uint64_t doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
+    int64_t days = era * 146097 + (int64_t)doe - 719468;
+    if (days < 0) {
+        return 0;
+    }
+    return (uint64_t)days * 86400u + (uint64_t)Time.Hour * 3600u +
+           (uint64_t)Time.Minute * 60u + (uint64_t)Time.Second;
+}
+
 EFI_STATUS ExitBootServicesComplete(
     EFI_HANDLE        ImageHandle,
     EFI_SYSTEM_TABLE *ST,
@@ -2009,6 +2045,8 @@ EFI_STATUS EFIAPI UefiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *ST) {
     } else {
         Status = PreloadDriversFromISO(ST, BootManagerDeviceHandle, &BootInfo);
     }
+
+    BootInfo.BootWallClock = ReadFirmwareWallClock(ST);
 
     Status = ExitBootServicesComplete(ImageHandle, ST, &BootInfo);
 
