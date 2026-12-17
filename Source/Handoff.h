@@ -27,6 +27,16 @@ typedef struct {
     char CPUName[64];
     char Manufacturer[64];
     char ProductName[64];
+
+    /* ACPI BGRT discovery result (zeroed when no usable BGRT). */
+    uint64_t BgrtImageAddress;
+    uint32_t BgrtImageOffsetX;
+    uint32_t BgrtImageOffsetY;
+    uint32_t BgrtImageWidth;
+    uint32_t BgrtImageHeight;
+    uint16_t BgrtImageBitCount;
+    uint8_t  BgrtTableStatus;
+    uint8_t  BgrtValid;
 } BOOTLOADER_HANDOFF;
 
 #define IMPLUSOS_BOOT_HANDOFF_SIGNATURE 0x48424d49u

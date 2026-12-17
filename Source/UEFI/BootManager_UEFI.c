@@ -12,6 +12,7 @@
 #include "../BootManager_libc/include/string.h"
 #include "../BootManager_libc/include/stdlib.h"
 #include "../Handoff.h"
+#include "../Bgrt.h"
 #include "../Math.h"
 
 #define STB_TRUETYPE_IMPLEMENTATION
@@ -754,6 +755,187 @@ static void DiscoverAcpiRsdp(EFI_SYSTEM_TABLE *ST, BOOT_INFO *BootInfo) {
             return;
         }
     }
+}
+
+static const BGRT_TABLE *FindBgrtTable(uint64_t RsdpAddress) {
+    if (RsdpAddress == 0) return NULL;
+
+    const ACPI_RSDP_V1 *V1 = (const ACPI_RSDP_V1 *)(UINTN)RsdpAddress;
+    if (V1->Signature[0] != 'R' || V1->Signature[1] != 'S' ||
+        V1->Signature[2] != 'D' || V1->Signature[3] != ' ' ||
+        V1->Signature[4] != 'P' || V1->Signature[5] != 'T' ||
+        V1->Signature[6] != 'R' || V1->Signature[7] != ' ' ||
+        bgrt_checksum8(V1, (UINT32)sizeof(*V1)) != 0) {
+        return NULL;
+    }
+
+    BOOLEAN UseXsdt = FALSE;
+    uint64_t RootAddress = (uint64_t)V1->RsdtAddress;
+    if (V1->Revision >= 2) {
+        const ACPI_RSDP_V2 *V2 = (const ACPI_RSDP_V2 *)(UINTN)RsdpAddress;
+        if (V2->Length >= sizeof(*V2) && V2->Length <= 64 &&
+            bgrt_checksum8(V2, V2->Length) == 0 &&
+            V2->XsdtAddress != 0) {
+            RootAddress = V2->XsdtAddress;
+            UseXsdt = TRUE;
+        }
+    }
+    if (RootAddress == 0) return NULL;
+
+    const BGRT_SDT_HEADER *Root =
+        (const BGRT_SDT_HEADER *)(UINTN)RootAddress;
+    if (Root->Signature[0] != (UseXsdt ? 'X' : 'R') ||
+        Root->Signature[1] != 'S' ||
+        Root->Signature[2] != 'D' ||
+        Root->Signature[3] != 'T') {
+        return NULL;
+    }
+    if (Root->Length < sizeof(*Root) || Root->Length > 0x01000000u ||
+        bgrt_checksum8(Root, Root->Length) != 0) {
+        return NULL;
+    }
+
+    UINT32 EntryBytes = Root->Length - (UINT32)sizeof(*Root);
+    const UINT8 *Entries = (const UINT8 *)Root + sizeof(*Root);
+    UINT32 EntrySize = UseXsdt ? 8u : 4u;
+    UINT32 EntryCount = EntryBytes / EntrySize;
+    for (UINT32 i = 0; i < EntryCount; ++i) {
+        const UINT8 *Entry = Entries + (UINTN)i * EntrySize;
+        uint64_t TableAddress = UseXsdt ? bgrt_le64(Entry)
+                                        : (uint64_t)bgrt_le32(Entry);
+        if (TableAddress == 0) continue;
+
+        const BGRT_TABLE *Table = (const BGRT_TABLE *)(UINTN)TableAddress;
+        if (Table->Signature[0] != 'B' || Table->Signature[1] != 'G' ||
+            Table->Signature[2] != 'R' || Table->Signature[3] != 'T') {
+            continue;
+        }
+        if (Table->Length < sizeof(*Table) || Table->Length > 4096u) {
+            continue;
+        }
+        if (bgrt_checksum8(Table, Table->Length) != 0) continue;
+        return Table;
+    }
+    return NULL;
+}
+
+/*
+ * Draws a BGRT DIB (BITMAPINFOHEADER at its start, no BMP file header)
+ * opaque at the BGRT offset, clipped to the screen. 24-bpp is BGR and
+ * 32-bpp is BGRX: the fourth byte is reserved and ignored, never alpha.
+ */
+static EFI_STATUS DrawBgrtDib(
+    EFI_SYSTEM_TABLE             *ST,
+    EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop,
+    const VOID                   *Dib,
+    uint64_t                      DibMaxBytes,
+    UINT32                        OffsetX,
+    UINT32                        OffsetY
+) {
+    if (!Dib) return EFI_INVALID_PARAMETER;
+
+    bgrt_bitmap_info_t Info;
+    if (!bgrt_parse_bitmap(Dib, DibMaxBytes, &Info)) {
+        return EFI_UNSUPPORTED;
+    }
+
+    UINT32 ScreenWidth  = Gop->Mode->Info->HorizontalResolution;
+    UINT32 ScreenHeight = Gop->Mode->Info->VerticalResolution;
+    if (OffsetX >= ScreenWidth || OffsetY >= ScreenHeight) {
+        return EFI_SUCCESS;
+    }
+    UINT32 DrawW = (Info.width  < ScreenWidth  - OffsetX) ? Info.width
+                                                          : ScreenWidth  - OffsetX;
+    UINT32 DrawH = (Info.height < ScreenHeight - OffsetY) ? Info.height
+                                                          : ScreenHeight - OffsetY;
+    if (DrawW == 0 || DrawH == 0) return EFI_SUCCESS;
+
+    EFI_GRAPHICS_OUTPUT_BLT_PIXEL *Blt = NULL;
+    UINT32 ChunkRows = DrawH;
+    for (;;) {
+        UINTN Bytes = (UINTN)DrawW * ChunkRows *
+                      sizeof(EFI_GRAPHICS_OUTPUT_BLT_PIXEL);
+        if (!EFI_ERROR(uefi_call_wrapper(ST->BootServices->AllocatePool, 3,
+                EfiLoaderData, Bytes, (VOID **)&Blt)) && Blt) {
+            break;
+        }
+        Blt = NULL;
+        if (ChunkRows == 1) return EFI_OUT_OF_RESOURCES;
+        ChunkRows = (ChunkRows + 1) / 2;
+    }
+
+    UINT32 Bpp = Info.bytes_per_pixel;
+    for (UINT32 y0 = 0; y0 < DrawH; y0 += ChunkRows) {
+        UINT32 rows = (DrawH - y0 < ChunkRows) ? (DrawH - y0) : ChunkRows;
+        EFI_GRAPHICS_OUTPUT_BLT_PIXEL *Out = Blt;
+
+        for (UINT32 r = 0; r < rows; ++r) {
+            UINT32 y = y0 + r;
+            UINT32 srcY = Info.top_down ? y : (Info.height - 1 - y);
+            const UINT8 *Src = Info.pixels +
+                               (UINTN)srcY * (UINTN)Info.row_size;
+            if (Bpp == 3) {
+                for (UINT32 x = 0; x < DrawW; ++x, Src += 3, ++Out) {
+                    Out->Blue = Src[0];
+                    Out->Green = Src[1];
+                    Out->Red = Src[2];
+                    Out->Reserved = 0;
+                }
+            } else {
+                for (UINT32 x = 0; x < DrawW; ++x, Src += 4, ++Out) {
+                    Out->Blue = Src[0];
+                    Out->Green = Src[1];
+                    Out->Red = Src[2];
+                    Out->Reserved = 0;
+                }
+            }
+        }
+
+        EFI_STATUS Status = uefi_call_wrapper(Gop->Blt, 10, Gop, Blt,
+            EfiBltBufferToVideo, 0, 0, OffsetX, OffsetY + y0,
+            DrawW, rows, 0);
+        if (EFI_ERROR(Status)) {
+            uefi_call_wrapper(ST->BootServices->FreePool, 1, Blt);
+            return Status;
+        }
+    }
+
+    uefi_call_wrapper(ST->BootServices->FreePool, 1, Blt);
+    return EFI_SUCCESS;
+}
+
+static BOOLEAN TryDrawBgrtImage(
+    EFI_SYSTEM_TABLE             *ST,
+    EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop,
+    BOOTLOADER_HANDOFF           *Handoff,
+    BOOT_INFO                    *BootInfo
+) {
+    if (Handoff && Handoff->BgrtValid && Handoff->BgrtImageAddress != 0) {
+        if (!EFI_ERROR(DrawBgrtDib(ST, Gop,
+                (const VOID *)(UINTN)Handoff->BgrtImageAddress,
+                BGRT_MAX_IMAGE_BYTES,
+                Handoff->BgrtImageOffsetX,
+                Handoff->BgrtImageOffsetY))) {
+            return TRUE;
+        }
+    }
+
+    if (BootInfo && BootInfo->AcpiRsdpAddress != 0) {
+        const BGRT_TABLE *Table = FindBgrtTable(BootInfo->AcpiRsdpAddress);
+        if (Table && bgrt_table_is_valid(Table) &&
+            Table->ImageType == BGRT_IMAGE_TYPE_BITMAP) {
+            uint64_t ImageAddress = bgrt_table_image_address(Table);
+            if (ImageAddress != 0 &&
+                !EFI_ERROR(DrawBgrtDib(ST, Gop,
+                    (const VOID *)(UINTN)ImageAddress,
+                    BGRT_MAX_IMAGE_BYTES,
+                    bgrt_table_image_offset_x(Table),
+                    bgrt_table_image_offset_y(Table)))) {
+                return TRUE;
+            }
+        }
+    }
+    return FALSE;
 }
 
 static EFI_STATUS LoadFromISO(
@@ -1897,10 +2079,18 @@ EFI_STATUS EFIAPI UefiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *ST) {
     const UINT32 BootBackground = 0x000000;
     FillScreen(Gop, BootBackground);
 
+    DiscoverAcpiRsdp(ST, &BootInfo);
+    if (Handoff && BootInfo.AcpiRsdpAddress == 0 &&
+        Handoff->AcpiRsdpAddress != 0) {
+        BootInfo.AcpiRsdpAddress  = Handoff->AcpiRsdpAddress;
+        BootInfo.AcpiRsdpSize     = Handoff->AcpiRsdpSize;
+        BootInfo.AcpiRsdpRevision = Handoff->AcpiRsdpRevision;
+    }
+
     VOID  *FontBuffer = NULL;
     UINTN  FontSize   = 0;
 
-    {
+    if (!TryDrawBgrtImage(ST, Gop, Handoff, &BootInfo)) {
         VOID    *BmpBuf  = NULL;
         UINTN    BmpSize = 0;
         BOOLEAN  loaded  = FALSE;
@@ -1979,14 +2169,6 @@ EFI_STATUS EFIAPI UefiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *ST) {
         BootInfo.BootDriveType = Handoff->BootDriveType;
         UseHandoffBootDriveType = TRUE;
     }
-    DiscoverAcpiRsdp(ST, &BootInfo);
-
-    if (Handoff && BootInfo.AcpiRsdpAddress == 0 && Handoff->AcpiRsdpAddress != 0) {
-        BootInfo.AcpiRsdpAddress   = Handoff->AcpiRsdpAddress;
-        BootInfo.AcpiRsdpSize      = Handoff->AcpiRsdpSize;
-        BootInfo.AcpiRsdpRevision  = Handoff->AcpiRsdpRevision;
-    }
-
     CaptureBootStorageIdentity(
         BootManagerDeviceHandle, ST, DevicePathFromHandle(
             BootManagerDeviceHandle), &BootInfo);

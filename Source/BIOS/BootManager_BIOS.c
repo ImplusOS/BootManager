@@ -1,4 +1,5 @@
 #include "BIOS_Handoff.h"
+#include "../Bgrt.h"
 #include "../BootManager_libc/include/string.h"
 
 #include "../ISO9660.h"
@@ -803,6 +804,228 @@ static void DisplayBMP(BIOS_FAT32 *fs, uint32_t Background) {
 }
 
 /*
+ * ACPI BGRT support for the legacy-BIOS boot manager. This code runs in a
+ * 32-bit environment, so every physical address read from ACPI is checked to
+ * lie entirely below 4 GiB before it is dereferenced.
+ */
+typedef struct {
+    char     signature[8];
+    uint8_t  checksum;
+    char     oem_id[6];
+    uint8_t  revision;
+    uint32_t rsdt_address;
+} __attribute__((packed)) BIOS_RSDP_V1;
+
+typedef struct {
+    BIOS_RSDP_V1 v1;
+    uint32_t     length;
+    uint64_t     xsdt_address;
+    uint8_t      extended_checksum;
+    uint8_t      reserved[3];
+} __attribute__((packed)) BIOS_RSDP_V2;
+
+static int bios_phys_fits(uint64_t addr, uint64_t size) {
+    uint64_t end = addr + size;
+    if (addr == 0 || end < addr) {
+        return 0;
+    }
+    return end <= 0x100000000ULL;
+}
+
+static int bios_get_rsdp_info(uint32_t addr, uint8_t *rev_out, uint32_t *len_out) {
+    if (!bios_phys_fits(addr, sizeof(BIOS_RSDP_V1))) {
+        return 0;
+    }
+
+    const BIOS_RSDP_V1 *v1 = (const BIOS_RSDP_V1 *)(uintptr_t)addr;
+    if (memcmp(v1->signature, "RSD PTR ", 8) != 0) {
+        return 0;
+    }
+    if (bgrt_checksum8(v1, (uint32_t)sizeof(*v1)) != 0) {
+        return 0;
+    }
+
+    uint8_t  rev = v1->revision;
+    uint32_t len = (uint32_t)sizeof(*v1);
+    if (rev >= 2 && bios_phys_fits(addr, sizeof(BIOS_RSDP_V2))) {
+        const BIOS_RSDP_V2 *v2 = (const BIOS_RSDP_V2 *)(uintptr_t)addr;
+        if (v2->length >= sizeof(*v2) && v2->length <= 64u &&
+            bios_phys_fits(addr, v2->length) &&
+            bgrt_checksum8(v2, v2->length) == 0) {
+            len = v2->length;
+        }
+    }
+
+    if (rev_out != NULL) *rev_out = rev;
+    if (len_out != NULL) *len_out = len;
+    return 1;
+}
+
+static uint32_t bios_scan_rsdp_range(uint32_t start, uint32_t length) {
+    for (uint32_t off = 0; off + (uint32_t)sizeof(BIOS_RSDP_V1) <= length; off += 16u) {
+        uint32_t addr = start + off;
+        if (bios_get_rsdp_info(addr, NULL, NULL)) {
+            return addr;
+        }
+    }
+    return 0;
+}
+
+static uint32_t bios_scan_rsdp(void) {
+    uint16_t ebda_seg = *(const volatile uint16_t *)(uintptr_t)0x40Eu;
+    uint32_t ebda = (uint32_t)ebda_seg << 4;
+    if (ebda >= 0x80000u && ebda < 0xA0000u) {
+        uint32_t found = bios_scan_rsdp_range(ebda, 1024u);
+        if (found != 0) {
+            return found;
+        }
+    }
+    return bios_scan_rsdp_range(0xE0000u, 0x20000u);
+}
+
+static const BGRT_TABLE *bios_find_bgrt_table(uint32_t rsdp_addr) {
+    uint8_t  rev = 0;
+    uint32_t len = 0;
+    if (!bios_get_rsdp_info(rsdp_addr, &rev, &len)) {
+        return NULL;
+    }
+    (void)len;
+
+    const BIOS_RSDP_V1 *v1 = (const BIOS_RSDP_V1 *)(uintptr_t)rsdp_addr;
+    int      use_xsdt = 0;
+    uint64_t root_addr = (uint64_t)v1->rsdt_address;
+
+    if (rev >= 2 && bios_phys_fits(rsdp_addr, sizeof(BIOS_RSDP_V2))) {
+        const BIOS_RSDP_V2 *v2 = (const BIOS_RSDP_V2 *)(uintptr_t)rsdp_addr;
+        if (v2->length >= sizeof(*v2) && v2->length <= 64u &&
+            bios_phys_fits(rsdp_addr, v2->length) &&
+            bgrt_checksum8(v2, v2->length) == 0 &&
+            v2->xsdt_address != 0) {
+            root_addr = v2->xsdt_address;
+            use_xsdt = 1;
+        }
+    }
+
+    if (!bios_phys_fits(root_addr, sizeof(BGRT_SDT_HEADER))) {
+        return NULL;
+    }
+    const BGRT_SDT_HEADER *root = (const BGRT_SDT_HEADER *)(uintptr_t)root_addr;
+    if (root->Signature[0] != (use_xsdt ? 'X' : 'R') ||
+        root->Signature[1] != 'S' ||
+        root->Signature[2] != 'D' ||
+        root->Signature[3] != 'T') {
+        return NULL;
+    }
+    if (root->Length < sizeof(BGRT_SDT_HEADER) ||
+        root->Length > 0x01000000u ||
+        !bios_phys_fits(root_addr, root->Length) ||
+        bgrt_checksum8(root, root->Length) != 0) {
+        return NULL;
+    }
+
+    uint32_t entry_bytes = root->Length - (uint32_t)sizeof(BGRT_SDT_HEADER);
+    uint32_t entry_size = use_xsdt ? 8u : 4u;
+    uint32_t entry_count = entry_bytes / entry_size;
+    const uint8_t *entries = (const uint8_t *)root + sizeof(BGRT_SDT_HEADER);
+    for (uint32_t i = 0; i < entry_count; ++i) {
+        const uint8_t *entry = entries + (uintptr_t)i * entry_size;
+        uint64_t table_addr = use_xsdt ? bgrt_le64(entry)
+                                       : (uint64_t)bgrt_le32(entry);
+        if (!bios_phys_fits(table_addr, sizeof(BGRT_TABLE))) {
+            continue;
+        }
+        const BGRT_TABLE *table = (const BGRT_TABLE *)(uintptr_t)table_addr;
+        uint32_t tlen = bgrt_le32((const uint8_t *)table + 4);
+        if (tlen < sizeof(BGRT_TABLE) || tlen > 4096u ||
+            !bios_phys_fits(table_addr, tlen)) {
+            continue;
+        }
+        if (!bgrt_table_is_valid(table)) {
+            continue;
+        }
+        return table;
+    }
+    return NULL;
+}
+
+static int DrawBgrtImage(const BGRT_TABLE *table, uint32_t Background) {
+    (void)Background;
+    if (!g_boot_info.FrameBufferBase || table == NULL) {
+        return 0;
+    }
+    if (!bgrt_table_is_valid(table)) {
+        return 0;
+    }
+    const uint8_t *table_raw = (const uint8_t *)table;
+    if (table_raw[39] != BGRT_IMAGE_TYPE_BITMAP) {
+        return 0;
+    }
+
+    uint64_t image_addr = bgrt_table_image_address(table);
+    if (!bios_phys_fits(image_addr, sizeof(BGRT_BITMAP_HEADER))) {
+        return 0;
+    }
+    bgrt_bitmap_info_t info;
+    if (!bgrt_parse_bitmap_header((const void *)(uintptr_t)image_addr, &info)) {
+        return 0;
+    }
+    if (!bios_phys_fits(image_addr, info.total_size)) {
+        return 0;
+    }
+    if (!bgrt_parse_bitmap((const void *)(uintptr_t)image_addr,
+                           info.total_size, &info)) {
+        return 0;
+    }
+
+    uint32_t screen_w = g_boot_info.HorizontalResolution;
+    uint32_t screen_h = g_boot_info.VerticalResolution;
+    if (screen_w == 0u || screen_h == 0u) {
+        return 0;
+    }
+    uint32_t offset_x = bgrt_table_image_offset_x(table);
+    uint32_t offset_y = bgrt_table_image_offset_y(table);
+    if (offset_x >= screen_w || offset_y >= screen_h) {
+        return 1;
+    }
+
+    uint32_t draw_w = (info.width < screen_w - offset_x) ? info.width
+                                                         : (screen_w - offset_x);
+    uint32_t draw_h = (info.height < screen_h - offset_y) ? info.height
+                                                          : (screen_h - offset_y);
+    if (draw_w == 0u || draw_h == 0u) {
+        return 1;
+    }
+
+    uint32_t *frame_buffer = (uint32_t *)(uintptr_t)g_boot_info.FrameBufferBase;
+    uint32_t pitch = g_boot_info.PixelsPerScanLine;
+    uint32_t bpp = info.bytes_per_pixel;
+
+    for (uint32_t r = 0; r < draw_h; ++r) {
+        uint32_t src_y = info.top_down ? r : (info.height - 1u - r);
+        const uint8_t *src = info.pixels + (uintptr_t)((uint64_t)src_y * info.row_size);
+        uint32_t *dst = frame_buffer +
+            (uintptr_t)((uint64_t)(offset_y + r) * pitch + offset_x);
+        if (bpp == 3u) {
+            for (uint32_t x = 0; x < draw_w; ++x, src += 3) {
+                dst[x] = 0xFF000000u |
+                         ((uint32_t)src[2] << 16) |
+                         ((uint32_t)src[1] << 8) |
+                         (uint32_t)src[0];
+            }
+        } else {
+            for (uint32_t x = 0; x < draw_w; ++x, src += 4) {
+                /* 32-bpp BGRX: the fourth byte is reserved, never alpha. */
+                dst[x] = 0xFF000000u |
+                         ((uint32_t)src[2] << 16) |
+                         ((uint32_t)src[1] << 8) |
+                         (uint32_t)src[0];
+            }
+        }
+    }
+    return 1;
+}
+
+/*
  * Draws one line of grey text centred near the bottom of the screen.
  * Glyphs are rasterised once each (ASCII glyphs cached) into an 8-bit
  * coverage buffer, converted through a 256-entry colour table blended against
@@ -1059,26 +1282,44 @@ void bootmanager_bios_main(BIOS_BOOT_PARAMS *params) {
     g_boot_info.PartitionStartLBA = is_iso ? 0 : fs.partition_lba;
     
 
-    g_boot_info.AcpiRsdpAddress = params->acpi_rsdp;
-    g_boot_info.AcpiRsdpSize = params->acpi_rsdp ? 20 : 0;
-    g_boot_info.AcpiRsdpRevision = 0;
+    uint32_t rsdp_addr = 0;
+    uint8_t  rsdp_rev = 0;
+    uint32_t rsdp_len = 0;
+    if (params->acpi_rsdp != 0 && params->acpi_rsdp <= 0xFFFFFFFFULL &&
+        bios_get_rsdp_info((uint32_t)params->acpi_rsdp, &rsdp_rev, &rsdp_len)) {
+        rsdp_addr = (uint32_t)params->acpi_rsdp;
+    } else {
+        rsdp_addr = bios_scan_rsdp();
+        if (rsdp_addr != 0) {
+            (void)bios_get_rsdp_info(rsdp_addr, &rsdp_rev, &rsdp_len);
+        }
+    }
+
+    g_boot_info.AcpiRsdpAddress = rsdp_addr;
+    g_boot_info.AcpiRsdpSize = rsdp_addr ? rsdp_len : 0u;
+    g_boot_info.AcpiRsdpRevision = rsdp_addr ? rsdp_rev : 0u;
     g_boot_info.BootDriveType = BOOT_DRIVE_TYPE_IDE;
+
+    const BGRT_TABLE *bgrt_table =
+        (rsdp_addr != 0) ? bios_find_bgrt_table(rsdp_addr) : NULL;
 
     const uint32_t BootBackground = 0x000000;
     FillScreen(BootBackground);
 
-    if (is_iso) {
-        uint32_t lba, size;
-        if (iso_find_path(&iso_fs, "/BootManager/Resource/Images/BootLogo.bmp", &lba, &size) == 0) {
-            void *Buffer = bios_malloc(size);
-            if (Buffer) {
-                if (iso_read_file_to(&iso_fs, "/BootManager/Resource/Images/BootLogo.bmp", Buffer, NULL) == 0)
-                    DrawBMPBuffer(Buffer, size, BootBackground);
-                bios_free(Buffer);
+    if (!DrawBgrtImage(bgrt_table, BootBackground)) {
+        if (is_iso) {
+            uint32_t lba, size;
+            if (iso_find_path(&iso_fs, "/BootManager/Resource/Images/BootLogo.bmp", &lba, &size) == 0) {
+                void *Buffer = bios_malloc(size);
+                if (Buffer) {
+                    if (iso_read_file_to(&iso_fs, "/BootManager/Resource/Images/BootLogo.bmp", Buffer, NULL) == 0)
+                        DrawBMPBuffer(Buffer, size, BootBackground);
+                    bios_free(Buffer);
+                }
             }
+        } else {
+            DisplayBMP(&fs, BootBackground);
         }
-    } else {
-        DisplayBMP(&fs, BootBackground);
     }
 
     char DisplayText[256] = {0};
