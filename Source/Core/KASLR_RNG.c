@@ -47,7 +47,6 @@ static int cpu_random(uint64_t *value)
     }
     for (int retry = 0; retry < 10; ++retry) {
         uint64_t out, ok;
-        /* RNDR; it clears Z on success */
         __asm__ __volatile__("mrs %0, s3_3_c2_c4_0; cset %1, ne"
                              : "=r"(out), "=r"(ok) :: "cc");
         if (ok) {
@@ -89,8 +88,6 @@ uint64_t kaslr_random_below(uint64_t count)
     if (count == 0u) {
         return 0;
     }
-    /* The high half of a 32x32 multiply. Keeps 64-bit division out of the
-       32-bit BIOS build; the counts here are far below 2^32. */
     return ((kaslr_get_random64() >> 32) * count) >> 32;
 }
 

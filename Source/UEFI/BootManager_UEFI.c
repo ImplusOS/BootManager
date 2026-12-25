@@ -1290,9 +1290,6 @@ static uint64_t UefiReadCr3(void)
     return value & ~0xFFFULL;
 }
 
-/* The firmware's identity map plus the kernel image at its virtual address.
-   Built before ExitBootServices, activated after it. The kernel replaces it in
-   init_paging(). */
 static EFI_STATUS UefiBuildKernelMap(EFI_SYSTEM_TABLE *ST, uint64_t virt,
                                      uint64_t phys, uint64_t span)
 {
@@ -1323,8 +1320,6 @@ static void UefiActivateKernelMap(void)
 #endif
 
 #if defined(__aarch64__)
-/* The kernel starts with the MMU off or turns it off, so its image has to be in
-   RAM and not just in the data cache. */
 static void AArch64CleanToRam(uint64_t base, uint64_t size)
 {
     uint64_t ctr;
@@ -1345,13 +1340,6 @@ typedef struct {
     UINT64 End;
 } KERNEL_RAM_RANGE;
 
-/*
- * Where in RAM the kernel image may go, best first; one range is used up before
- * the next is tried. The best ranges keep clear of the low addresses that the
- * kernel's UserWindows.c reserves for i386 and Windows programs: an image in
- * one of those turns that feature off for the whole boot. The x86_64 kernel has
- * to stay below 4 GiB because the other CPUs load its CR3 in 32-bit mode.
- */
 static const KERNEL_RAM_RANGE mKernelRamRanges[] = {
 #if defined(__aarch64__)
     { 0x0000000040000000ULL, 0x0000000070000000ULL },
@@ -1364,8 +1352,6 @@ static const KERNEL_RAM_RANGE mKernelRamRanges[] = {
 #endif
 };
 
-/* Number of aligned places for Span bytes in the part of the descriptor that
-   lies in Range; the first of them goes to *First. */
 static UINT64 CountImageSlots(const EFI_MEMORY_DESCRIPTOR *Desc,
                               const KERNEL_RAM_RANGE *Range,
                               UINT64 Span, UINT64 *First)
@@ -1384,7 +1370,6 @@ static UINT64 CountImageSlots(const EFI_MEMORY_DESCRIPTOR *Desc,
 static uint64_t UefiAllocImage(size_t pages, void *ctx)
 {
     EFI_SYSTEM_TABLE *ST = ((UEFI_ELF_ALLOC_CTX *)ctx)->ST;
-    /* The kernel maps the image with 2 MiB pages: own the last one whole. */
     UINT64 Span = ((UINT64)pages * EFI_PAGE_SIZE + KASLR_IMAGE_ALIGN - 1) &
                   ~(KASLR_IMAGE_ALIGN - 1);
 
@@ -1413,8 +1398,6 @@ static uint64_t UefiAllocImage(size_t pages, void *ctx)
             Slots += CountImageSlots((EFI_MEMORY_DESCRIPTOR *)((UINT8 *)Map + i * DescSize),
                                      Range, Span, &First);
 
-        /* The map is a snapshot and the pool allocation above came after its
-           size query, so a slot can turn out to be taken. */
         for (UINTN Try = 0; Slots != 0 && Try < 16 && Result == 0; Try++) {
             UINT64 Pick = kaslr_random_below(Slots);
             for (UINTN i = 0; i < Count; i++) {
@@ -1447,9 +1430,6 @@ static uint64_t UefiPickVirtualBase(uint64_t span, void *ctx)
 
 static uint64_t ReadFirmwareWallClock(EFI_SYSTEM_TABLE *ST);
 
-/* The CPU's own generator is mixed in by kaslr_get_random64(). These cover
-   machines without one: the firmware's RNG, the clock, and how long the timer
-   stalls really take. */
 static void SeedKaslr(EFI_SYSTEM_TABLE *ST)
 {
     static EFI_GUID RngGuid =
@@ -1580,7 +1560,6 @@ EFI_STATUS LoadKernelELF(
     Status = UefiBuildKernelMap(ST, Result.base, Result.physical_base, Result.span);
     if (EFI_ERROR(Status)) return Status;
 #elif defined(__aarch64__)
-    /* The arm64 kernel maps itself and is entered at its physical address. */
     *EntryPoint = Result.entry - Result.base + Result.physical_base;
     AArch64CleanToRam(Result.physical_base, Result.span);
 #endif

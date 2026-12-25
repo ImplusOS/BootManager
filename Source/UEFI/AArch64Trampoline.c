@@ -6,10 +6,6 @@ __attribute__((used))
 void aarch64_el2_to_el1_and_call(void *boot_info, unsigned long kernel_entry)
 {
     __asm__ volatile (
-        /* The firmware may run with HCR_EL2.TGE set, which makes the eret to
-           EL1 illegal, or with E2H, which redirects the *_el1 accesses below to
-           EL2. E2H changes the EL2 translation regime, so EL2's MMU goes off
-           first. Only RW (EL1 is AArch64) stays set. */
         "mrs  x2, sctlr_el2            \n"
         "bic  x2, x2, #1               \n"
         "msr  sctlr_el2, x2            \n"

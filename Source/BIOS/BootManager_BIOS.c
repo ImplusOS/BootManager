@@ -568,8 +568,6 @@ static int fat32_read_file_to(BIOS_FAT32 *fs, const char *path, void *dest, uint
 static uint64_t g_kernel_pdpt[512] __attribute__((aligned(4096)));
 static uint64_t g_kernel_pd[512] __attribute__((aligned(4096)));
 
-/* Page tables for the image; bios_enter_kernel64 hangs the PDPT under the last
-   PML4 entry. kaslr_pick_virtual_base() keeps the image in one 1 GiB slot. */
 static void map_kernel_image(uint64_t virt, uint64_t phys, uint64_t span) {
     memset(g_kernel_pdpt, 0, sizeof(g_kernel_pdpt));
     memset(g_kernel_pd, 0, sizeof(g_kernel_pd));
@@ -578,7 +576,6 @@ static void map_kernel_image(uint64_t virt, uint64_t phys, uint64_t span) {
         g_kernel_pd[(uint32_t)((virt + off) >> 21) & 0x1FFu] = (phys + off) | 0x83u;
 }
 
-/* Copies the image to phys_base and relocates it for a random virtual base. */
 static int load_kernel_elf(void *image, uint32_t image_size, uint64_t phys_base,
                            uint64_t *entry_out, uint64_t *virt_base_out,
                            uint64_t *slide_out) {
@@ -1264,8 +1261,6 @@ void bootmanager_bios_main(BIOS_BOOT_PARAMS *params) {
         for (;;) hal_cpu_halt();
     }
 
-    /* From 0x18000000 up, clear of the low addresses the kernel reserves for
-       i386 and Windows programs. */
     uint64_t entry = 0;
     uint64_t virt_base = 0;
     uint64_t slide = 0;
