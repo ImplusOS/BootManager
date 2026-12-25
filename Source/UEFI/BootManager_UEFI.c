@@ -13,7 +13,7 @@
 #include "../BootManager_libc/Include/string.h"
 #include "../BootManager_libc/Include/stdlib.h"
 #include "../Handoff.h"
-#include "../BGRT.h"
+#include "../ACPI/BGRT.h"
 #include "../Math.h"
 
 #define STB_TRUETYPE_IMPLEMENTATION
@@ -67,7 +67,7 @@
     { 0xf2fd1544, 0x9794, 0x4a2c, {0x99, 0x2e, 0xe5, 0xbb, 0xcf, 0x20, 0xe3, 0x94} }
 #endif
 
-#include "../ISO9660.h"
+#include "../FileSystem/ISO9660.h"
 #include "../BootInfo.h"
 #include "../ELFDefs.h"
 #include "../Core/ELFLoader.h"

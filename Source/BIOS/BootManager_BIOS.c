@@ -1,8 +1,8 @@
 #include "BIOS_Handoff.h"
-#include "../BGRT.h"
+#include "../ACPI/BGRT.h"
 #include "../BootManager_libc/Include/string.h"
 
-#include "../ISO9660.h"
+#include "../FileSystem/ISO9660.h"
 #include <stdint.h>
 #include <stddef.h>
 
