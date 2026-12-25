@@ -715,12 +715,6 @@ static void FillScreen(uint32_t Color) {
             FrameBuffer[y * Pitch + x] = Color;
 }
 
-/*
- * Draws a 24/32-bpp BMP centred on screen, blending translucent pixels against
- * the known Background colour (what FillScreen just painted) instead of
- * reading the framebuffer back: VRAM reads are uncached and were the dominant
- * cost of the old per-pixel version. Each output row is written sequentially.
- */
 static void DrawBMPBuffer(const void *Buffer, uint32_t Size, uint32_t Background) {
     if (!g_boot_info.FrameBufferBase || !Buffer) return;
     if (Size < sizeof(BMP_FILE_HEADER) + sizeof(BMP_INFO_HEADER)) return;
@@ -774,7 +768,7 @@ static void DrawBMPBuffer(const void *Buffer, uint32_t Size, uint32_t Background
         } else {
             for (uint32_t x = 0; x < DrawW; x++, Src += 4) {
                 uint32_t a = Src[3];
-                if (a == 0) continue;               /* already Background */
+                if (a == 0) continue;
                 uint32_t cr = Src[2], cg = Src[1], cb = Src[0];
                 if (a != 0xFF) {
                     uint32_t ia = 255 - a;
@@ -803,11 +797,6 @@ static void DisplayBMP(BIOS_FAT32 *fs, uint32_t Background) {
     bios_free(Buffer);
 }
 
-/*
- * ACPI BGRT support for the legacy-BIOS boot manager. This code runs in a
- * 32-bit environment, so every physical address read from ACPI is checked to
- * lie entirely below 4 GiB before it is dereferenced.
- */
 typedef struct {
     char     signature[8];
     uint8_t  checksum;
@@ -1014,7 +1003,6 @@ static int DrawBgrtImage(const BGRT_TABLE *table, uint32_t Background) {
             }
         } else {
             for (uint32_t x = 0; x < draw_w; ++x, src += 4) {
-                /* 32-bpp BGRX: the fourth byte is reserved, never alpha. */
                 dst[x] = 0xFF000000u |
                          ((uint32_t)src[2] << 16) |
                          ((uint32_t)src[1] << 8) |
@@ -1025,13 +1013,6 @@ static int DrawBgrtImage(const BGRT_TABLE *table, uint32_t Background) {
     return 1;
 }
 
-/*
- * Draws one line of grey text centred near the bottom of the screen.
- * Glyphs are rasterised once each (ASCII glyphs cached) into an 8-bit
- * coverage buffer, converted through a 256-entry colour table blended against
- * the known Background colour, and written to the framebuffer row by row.
- * No framebuffer reads; the text area must be plain Background.
- */
 #define BOOT_TEXT_GREY 160u
 
 typedef struct {

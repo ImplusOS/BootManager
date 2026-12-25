@@ -535,12 +535,7 @@ static BOOLEAN ShouldUseHandoffBootDriveType(uint32_t HandoffType,
                                              uint32_t DetectedType) {
     if (!IsKnownBootDriveType(HandoffType)) return FALSE;
     if (!IsKnownBootDriveType(DetectedType)) return TRUE;
-
-    /*
-     * Some firmware reports the BootManager image through a controller-level
-     * path after the first-stage loader already identified the removable USB
-     * boot path. Keep that media protocol for kernel disk probing.
-     */
+    
     return HandoffType == BOOT_DRIVE_TYPE_USB &&
            DetectedType != BOOT_DRIVE_TYPE_USB;
 }
@@ -819,11 +814,6 @@ static const BGRT_TABLE *FindBgrtTable(uint64_t RsdpAddress) {
     return NULL;
 }
 
-/*
- * Draws a BGRT DIB (BITMAPINFOHEADER at its start, no BMP file header)
- * opaque at the BGRT offset, clipped to the screen. 24-bpp is BGR and
- * 32-bpp is BGRX: the fourth byte is reserved and ignored, never alpha.
- */
 static EFI_STATUS DrawBgrtDib(
     EFI_SYSTEM_TABLE             *ST,
     EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop,
@@ -1626,10 +1616,6 @@ static EFI_STATUS PreloadDriverModules(
     return EFI_SUCCESS;
 }
 
-/* The firmware clock as Unix seconds (UTC), or 0. The kernel has no driver
- * for every board's RTC (AArch64 boards put theirs wherever they like), so
- * this is where its wall clock starts. TimeZone is ignored, as Linux's
- * rtc-efi does: firmware keeps the clock in UTC. */
 static uint64_t ReadFirmwareWallClock(EFI_SYSTEM_TABLE *ST)
 {
     EFI_TIME Time;
@@ -1647,7 +1633,6 @@ static uint64_t ReadFirmwareWallClock(EFI_SYSTEM_TABLE *ST)
         Time.Hour > 23 || Time.Minute > 59 || Time.Second > 59) {
         return 0;
     }
-    /* Days from civil (H. Hinnant), proleptic Gregorian. */
     int64_t y = (int64_t)Time.Year - (Time.Month <= 2 ? 1 : 0);
     int64_t era = (y >= 0 ? y : y - 399) / 400;
     uint64_t yoe = (uint64_t)(y - era * 400);
@@ -1742,17 +1727,6 @@ void FillScreen(EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop, UINT32 Color) {
     }
 }
 
-/*
- * Draws a 24/32-bpp BMP centred on screen.
- *
- * The logo is composited in system RAM against the known Background colour
- * (the colour the screen was just cleared to) and pushed to the display with
- * EfiBltBufferToVideo, ideally in a single call. This avoids the two slow
- * paths the old per-pixel version hit: reading back from the (uncached /
- * write-combined) framebuffer for every pixel, and one Gop->Blt call per pixel
- * when the framebuffer is not directly addressable. Blt pixels are always
- * BGRx, so GOP also takes care of RGB vs BGR framebuffer layouts.
- */
 static EFI_STATUS DisplayBMPFromBuffer(
     EFI_SYSTEM_TABLE             *ST,
     EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop,
@@ -1782,7 +1756,6 @@ static EFI_STATUS DisplayBMPFromBuffer(
         return EFI_LOAD_ERROR;
     UINT8 *PixelData = (UINT8 *)Buffer + FileHdr->bfOffBits;
 
-    /* Centre on screen; crop symmetrically if the image is larger. */
     UINT32 ScreenWidth  = Gop->Mode->Info->HorizontalResolution;
     UINT32 ScreenHeight = Gop->Mode->Info->VerticalResolution;
     UINT32 DrawW = (width  < ScreenWidth)  ? width  : ScreenWidth;
@@ -1793,7 +1766,6 @@ static EFI_STATUS DisplayBMPFromBuffer(
     UINT32 SrcX = (width  - DrawW) / 2;
     UINT32 SrcY = (height - DrawH) / 2;
 
-    /* Grab the whole draw area if possible, otherwise fewer rows per Blt. */
     EFI_GRAPHICS_OUTPUT_BLT_PIXEL *Blt = NULL;
     UINT32 ChunkRows = DrawH;
     for (;;) {
@@ -1850,20 +1822,6 @@ static EFI_STATUS DisplayBMPFromBuffer(
     return EFI_SUCCESS;
 }
 
-/*
- * Draws one line of grey text centred near the bottom of the screen.
- *
- * Like DisplayBMPFromBuffer, nothing is read back from video memory and
- * nothing is drawn per pixel through GOP:
- *   1. every glyph is rasterised once (repeated ASCII glyphs come from a small
- *      cache) and max-combined into one 8-bit coverage buffer for the line;
- *   2. coverage is turned into pixels through a 256-entry colour table that
- *      blends the text colour with the known Background colour;
- *   3. the line's bounding box goes to the screen in a single
- *      EfiBltBufferToVideo call.
- * The text area must therefore be plain Background (it sits 40 px above the
- * bottom edge, below the centred logo).
- */
 #define BOOT_TEXT_GREY 160u
 
 typedef struct {
@@ -1892,8 +1850,6 @@ void DrawTextGraySmallCenterBottom(
 
     float scale = stbtt_ScaleForPixelHeight(&font, 26.0f);
 
-    /* Pass 1: glyph indices, pen positions and the line's ink bounding box
-     * (relative to the start of the baseline). */
     enum { MAX_CHARS = 256 };
     int  Glyph[MAX_CHARS];
     int  PenX[MAX_CHARS];
@@ -1920,7 +1876,7 @@ void DrawTextGraySmallCenterBottom(
             Pen += (int)(stbtt_GetGlyphKernAdvance(&font, g, g2) * scale);
         }
     }
-    if (MaxX <= MinX || MaxY <= MinY) return;   /* nothing visible */
+    if (MaxX <= MinX || MaxY <= MinY) return;
 
     int TextWidth = Pen;
     int BoxW = MaxX - MinX;
@@ -1928,10 +1884,9 @@ void DrawTextGraySmallCenterBottom(
 
     UINT32 ScreenWidth  = Gop->Mode->Info->HorizontalResolution;
     UINT32 ScreenHeight = Gop->Mode->Info->VerticalResolution;
-    int    BaseX = ((int)ScreenWidth - TextWidth) / 2;   /* pen origin   */
-    int    BaseY = (int)ScreenHeight - 40;               /* baseline     */
+    int    BaseX = ((int)ScreenWidth - TextWidth) / 2;
+    int    BaseY = (int)ScreenHeight - 40;
 
-    /* Visible part of the box on screen. */
     int ScrX0 = BaseX + MinX, ScrY0 = BaseY + MinY;
     int ScrX1 = ScrX0 + BoxW, ScrY1 = ScrY0 + BoxH;
     int ClipX0 = ScrX0 < 0 ? 0 : ScrX0;
@@ -1954,7 +1909,6 @@ void DrawTextGraySmallCenterBottom(
     }
     uefi_call_wrapper(ST->BootServices->SetMem, 3, Cov, CovBytes, 0);
 
-    /* Pass 2: rasterise into the coverage buffer. */
     BOOT_GLYPH_CACHE Cache[128];
     uefi_call_wrapper(ST->BootServices->SetMem, 3, Cache, sizeof(Cache), 0);
 
@@ -1994,7 +1948,6 @@ void DrawTextGraySmallCenterBottom(
         if (Cache[c].Bitmap)
             uefi_call_wrapper(ST->BootServices->FreePool, 1, Cache[c].Bitmap);
 
-    /* Coverage -> pixel lookup table (text colour over Background). */
     EFI_GRAPHICS_OUTPUT_BLT_PIXEL Lut[256];
     {
         UINT32 bgR = (Background >> 16) & 0xFF;
@@ -2209,8 +2162,6 @@ EFI_STATUS EFIAPI UefiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *ST) {
         Status = LoadFromISO(ST, BootManagerDeviceHandle,
             "Kernel/Kernel_Main.ELF", &KernelBuffer, &KernelSize);
         if (!EFI_ERROR(Status)) {
-            /* Keep PartitionStartLBA (El Torito boot image LBA)
-               so the kernel knows the correct starting sector. */
         }
     }
 
