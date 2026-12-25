@@ -7,6 +7,7 @@
 #include <Protocol/BlockIo.h>
 #include <Protocol/DevicePath.h>
 #include <Protocol/PciIo.h>
+#include <Protocol/Rng.h>
 #include <Library/DevicePathLib.h>
 #include <Guid/FileInfo.h>
 #include "../BootManager_libc/include/string.h"
@@ -1279,159 +1280,196 @@ static EFI_STATUS LoadFileToMemoryBelow4G(
     return EFI_SUCCESS;
 }
 
-typedef struct {
-    EFI_SYSTEM_TABLE *ST;
-    UINT64           fallback_span;
-} UEFI_ELF_ALLOC_CTX;
+#if defined(__x86_64__) || defined(MDE_CPU_X64)
+static EFI_PHYSICAL_ADDRESS g_kernel_page_table_root;
 
-static BOOLEAN IsReclaimableMemory(UINT32 Type)
+static uint64_t UefiReadCr3(void)
 {
-    return (Type == EfiConventionalMemory   ||
-            Type == EfiBootServicesCode     ||
-            Type == EfiBootServicesData     ||
-            Type == EfiLoaderCode           ||
-            Type == EfiLoaderData);
+    uint64_t value;
+    __asm__ volatile("mov %%cr3, %0" : "=r"(value));
+    return value & ~0xFFFULL;
 }
 
-static BOOLEAN IsRangeReclaimable(
-    EFI_SYSTEM_TABLE     *ST,
-    EFI_PHYSICAL_ADDRESS  Base,
-    UINTN                 Pages)
+/* The firmware's identity map plus the kernel image at its virtual address.
+   Built before ExitBootServices, activated after it. The kernel replaces it in
+   init_paging(). */
+static EFI_STATUS UefiBuildKernelMap(EFI_SYSTEM_TABLE *ST, uint64_t virt,
+                                     uint64_t phys, uint64_t span)
 {
-    UINTN                MapSize    = 0;
-    UINTN                MapKey     = 0;
-    UINTN                DescSize   = 0;
-    UINT32               DescVer    = 0;
-    EFI_STATUS           Status;
+    EFI_PHYSICAL_ADDRESS pages = 0xFFFFFFFFULL;
+    EFI_STATUS status = uefi_call_wrapper(ST->BootServices->AllocatePages, 4,
+        AllocateMaxAddress, EfiLoaderData, 3, &pages);
+    if (EFI_ERROR(status)) return status;
 
-    Status = uefi_call_wrapper(ST->BootServices->GetMemoryMap, 5,
+    uint64_t *pml4 = (uint64_t *)(UINTN)pages;
+    uint64_t *pdpt = pml4 + 512;
+    uint64_t *pd = pdpt + 512;
+    memcpy(pml4, (void *)(UINTN)UefiReadCr3(), EFI_PAGE_SIZE);
+    memset(pdpt, 0, 2 * EFI_PAGE_SIZE);
+
+    pml4[(virt >> 39) & 0x1FF] = (uint64_t)(UINTN)pdpt | 0x003ULL;
+    pdpt[(virt >> 30) & 0x1FF] = (uint64_t)(UINTN)pd | 0x003ULL;
+    for (uint64_t off = 0; off < span; off += KASLR_IMAGE_ALIGN)
+        pd[((virt + off) >> 21) & 0x1FF] = (phys + off) | 0x083ULL;
+
+    g_kernel_page_table_root = pages;
+    return EFI_SUCCESS;
+}
+
+static void UefiActivateKernelMap(void)
+{
+    __asm__ volatile("mov %0, %%cr3" :: "r"((uint64_t)g_kernel_page_table_root) : "memory");
+}
+#endif
+
+#if defined(__aarch64__)
+/* The kernel starts with the MMU off or turns it off, so its image has to be in
+   RAM and not just in the data cache. */
+static void AArch64CleanToRam(uint64_t base, uint64_t size)
+{
+    uint64_t ctr;
+    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    uint64_t line = 4ULL << ((ctr >> 16) & 0xF);
+    for (uint64_t p = base & ~(line - 1); p < base + size; p += line)
+        __asm__ volatile("dc cvac, %0" :: "r"(p) : "memory");
+    __asm__ volatile("dsb sy; ic iallu; dsb sy; isb" ::: "memory");
+}
+#endif
+
+typedef struct {
+    EFI_SYSTEM_TABLE *ST;
+} UEFI_ELF_ALLOC_CTX;
+
+typedef struct {
+    UINT64 Start;
+    UINT64 End;
+} KERNEL_RAM_RANGE;
+
+/*
+ * Where in RAM the kernel image may go, best first; one range is used up before
+ * the next is tried. The best ranges keep clear of the low addresses that the
+ * kernel's UserWindows.c reserves for i386 and Windows programs: an image in
+ * one of those turns that feature off for the whole boot. The x86_64 kernel has
+ * to stay below 4 GiB because the other CPUs load its CR3 in 32-bit mode.
+ */
+static const KERNEL_RAM_RANGE mKernelRamRanges[] = {
+#if defined(__aarch64__)
+    { 0x0000000040000000ULL, 0x0000000070000000ULL },
+    { 0x0000000040000000ULL, 0x0000000100000000ULL },
+    { 0x0000000040000000ULL, 0x0000008000000000ULL },
+#else
+    { 0x0000000018000000ULL, 0x000000007FE00000ULL },
+    { 0x0000000018000000ULL, 0x0000000100000000ULL },
+    { 0x0000000001000000ULL, 0x0000000100000000ULL },
+#endif
+};
+
+/* Number of aligned places for Span bytes in the part of the descriptor that
+   lies in Range; the first of them goes to *First. */
+static UINT64 CountImageSlots(const EFI_MEMORY_DESCRIPTOR *Desc,
+                              const KERNEL_RAM_RANGE *Range,
+                              UINT64 Span, UINT64 *First)
+{
+    if (Desc->Type != EfiConventionalMemory) return 0;
+    UINT64 Start = Desc->PhysicalStart;
+    UINT64 End   = Start + Desc->NumberOfPages * EFI_PAGE_SIZE;
+    if (Start < Range->Start) Start = Range->Start;
+    if (End > Range->End) End = Range->End;
+    Start = (Start + KASLR_IMAGE_ALIGN - 1) & ~(KASLR_IMAGE_ALIGN - 1);
+    if (End < Start || End - Start < Span) return 0;
+    *First = Start;
+    return (End - Start - Span) / KASLR_IMAGE_ALIGN + 1;
+}
+
+static uint64_t UefiAllocImage(size_t pages, void *ctx)
+{
+    EFI_SYSTEM_TABLE *ST = ((UEFI_ELF_ALLOC_CTX *)ctx)->ST;
+    /* The kernel maps the image with 2 MiB pages: own the last one whole. */
+    UINT64 Span = ((UINT64)pages * EFI_PAGE_SIZE + KASLR_IMAGE_ALIGN - 1) &
+                  ~(KASLR_IMAGE_ALIGN - 1);
+
+    UINTN  MapSize = 0, MapKey = 0, DescSize = 0;
+    UINT32 DescVer = 0;
+    EFI_STATUS Status = uefi_call_wrapper(ST->BootServices->GetMemoryMap, 5,
         &MapSize, NULL, &MapKey, &DescSize, &DescVer);
-    if (Status != EFI_BUFFER_TOO_SMALL || MapSize == 0 || DescSize == 0)
-        return FALSE;
+    if (Status != EFI_BUFFER_TOO_SMALL || DescSize == 0) return 0;
 
     MapSize += DescSize * 8;
     EFI_MEMORY_DESCRIPTOR *Map = NULL;
     Status = uefi_call_wrapper(ST->BootServices->AllocatePool, 3,
         EfiLoaderData, MapSize, (VOID **)&Map);
-    if (EFI_ERROR(Status) || !Map)
-        return FALSE;
+    if (EFI_ERROR(Status) || !Map) return 0;
 
+    uint64_t Result = 0;
     Status = uefi_call_wrapper(ST->BootServices->GetMemoryMap, 5,
         &MapSize, Map, &MapKey, &DescSize, &DescVer);
-    if (EFI_ERROR(Status)) {
-        uefi_call_wrapper(ST->BootServices->FreePool, 1, Map);
-        return FALSE;
-    }
+    UINTN Count = EFI_ERROR(Status) ? 0 : MapSize / DescSize;
 
-    EFI_PHYSICAL_ADDRESS RangeEnd = Base + (EFI_PHYSICAL_ADDRESS)(Pages * EFI_PAGE_SIZE);
+    for (UINTN r = 0; r < sizeof(mKernelRamRanges) / sizeof(mKernelRamRanges[0]) &&
+                      Result == 0; r++) {
+        const KERNEL_RAM_RANGE *Range = &mKernelRamRanges[r];
+        UINT64 Slots = 0, First = 0;
+        for (UINTN i = 0; i < Count; i++)
+            Slots += CountImageSlots((EFI_MEMORY_DESCRIPTOR *)((UINT8 *)Map + i * DescSize),
+                                     Range, Span, &First);
 
-    EFI_PHYSICAL_ADDRESS Covered = Base;
-    UINTN                EntryCount = MapSize / DescSize;
-
-    for (UINTN i = 0; i < EntryCount && Covered < RangeEnd; ++i) {
-        EFI_MEMORY_DESCRIPTOR *Desc =
-            (EFI_MEMORY_DESCRIPTOR *)((UINT8 *)Map + i * DescSize);
-
-        EFI_PHYSICAL_ADDRESS DescStart = Desc->PhysicalStart;
-        EFI_PHYSICAL_ADDRESS DescEnd   = DescStart +
-            (EFI_PHYSICAL_ADDRESS)(Desc->NumberOfPages * EFI_PAGE_SIZE);
-            
-        if (DescEnd <= Base || DescStart >= RangeEnd)
-            continue;
-
-        if (!IsReclaimableMemory(Desc->Type)) {
-            uefi_call_wrapper(ST->BootServices->FreePool, 1, Map);
-            return FALSE;
+        /* The map is a snapshot and the pool allocation above came after its
+           size query, so a slot can turn out to be taken. */
+        for (UINTN Try = 0; Slots != 0 && Try < 16 && Result == 0; Try++) {
+            UINT64 Pick = kaslr_random_below(Slots);
+            for (UINTN i = 0; i < Count; i++) {
+                UINT64 Here = CountImageSlots(
+                    (EFI_MEMORY_DESCRIPTOR *)((UINT8 *)Map + i * DescSize),
+                    Range, Span, &First);
+                if (Pick >= Here) {
+                    Pick -= Here;
+                    continue;
+                }
+                EFI_PHYSICAL_ADDRESS Address = First + Pick * KASLR_IMAGE_ALIGN;
+                Status = uefi_call_wrapper(ST->BootServices->AllocatePages, 4,
+                    AllocateAddress, EfiLoaderData,
+                    (UINTN)(Span / EFI_PAGE_SIZE), &Address);
+                if (!EFI_ERROR(Status)) Result = Address;
+                break;
+            }
         }
-
-        if (DescStart <= Covered)
-            Covered = DescEnd;
     }
 
     uefi_call_wrapper(ST->BootServices->FreePool, 1, Map);
-
-    return (Covered >= RangeEnd);
+    return Result;
 }
 
-static void *UefiElfAllocAt(uint64_t address, size_t pages, void *ctx)
+static uint64_t UefiPickVirtualBase(uint64_t span, void *ctx)
 {
-    UEFI_ELF_ALLOC_CTX   *AllocCtx = (UEFI_ELF_ALLOC_CTX *)ctx;
-    EFI_PHYSICAL_ADDRESS  Requested = (EFI_PHYSICAL_ADDRESS)address;
-
-    EFI_STATUS Status = uefi_call_wrapper(
-        AllocCtx->ST->BootServices->AllocatePages, 4,
-        AllocateAddress, EfiLoaderData, (UINTN)pages, &Requested);
-    if (!EFI_ERROR(Status))
-        return (void *)(UINTN)Requested;
-
-    if (IsRangeReclaimable(AllocCtx->ST,
-                           (EFI_PHYSICAL_ADDRESS)address,
-                           (UINTN)pages)) {
-        return (void *)(UINTN)address;
-    }
-
-    return NULL;
+    (void)ctx;
+    return kaslr_pick_virtual_base(span);
 }
 
-static void *UefiElfAllocAny(size_t pages, uint64_t *phys_out, void *ctx)
+static uint64_t ReadFirmwareWallClock(EFI_SYSTEM_TABLE *ST);
+
+/* The CPU's own generator is mixed in by kaslr_get_random64(). These cover
+   machines without one: the firmware's RNG, the clock, and how long the timer
+   stalls really take. */
+static void SeedKaslr(EFI_SYSTEM_TABLE *ST)
 {
-    UEFI_ELF_ALLOC_CTX *AllocCtx = (UEFI_ELF_ALLOC_CTX *)ctx;
-    UINT64 Span = (UINT64)pages * EFI_PAGE_SIZE;
-    AllocCtx->fallback_span = Span;
-
-    UINTN  MapSize  = 0, MapKey = 0, DescSize = 0;
-    UINT32 DescVer  = 0;
-    EFI_STATUS Status = uefi_call_wrapper(AllocCtx->ST->BootServices->GetMemoryMap, 5,
-        &MapSize, NULL, &MapKey, &DescSize, &DescVer);
-    if (Status == EFI_BUFFER_TOO_SMALL && MapSize > 0 && DescSize > 0) {
-        MapSize += DescSize * 8;
-        EFI_MEMORY_DESCRIPTOR *Map = NULL;
-        Status = uefi_call_wrapper(AllocCtx->ST->BootServices->AllocatePool, 3,
-            EfiLoaderData, MapSize, (VOID **)&Map);
-        if (!EFI_ERROR(Status) && Map) {
-            Status = uefi_call_wrapper(AllocCtx->ST->BootServices->GetMemoryMap, 5,
-                &MapSize, Map, &MapKey, &DescSize, &DescVer);
-            if (!EFI_ERROR(Status)) {
-                UINTN Count = MapSize / DescSize;
-                for (UINTN i = 0; i < Count; i++) {
-                    EFI_MEMORY_DESCRIPTOR *D =
-                        (EFI_MEMORY_DESCRIPTOR *)((UINT8 *)Map + i * DescSize);
-                    if (D->Type != EfiConventionalMemory) continue;
-
-                    EFI_PHYSICAL_ADDRESS RegionStart = D->PhysicalStart;
-                    EFI_PHYSICAL_ADDRESS RegionEnd   =
-                        RegionStart + (EFI_PHYSICAL_ADDRESS)(D->NumberOfPages * EFI_PAGE_SIZE);
-
-                    for (EFI_PHYSICAL_ADDRESS Candidate =
-                             (RegionStart + 0xFFFFF) & ~(EFI_PHYSICAL_ADDRESS)0xFFFFF;
-                         Candidate + Span <= RegionEnd;
-                         Candidate += 0x00100000ULL)
-                    {
-                        EFI_PHYSICAL_ADDRESS Requested = Candidate;
-                        Status = uefi_call_wrapper(
-                            AllocCtx->ST->BootServices->AllocatePages, 4,
-                            AllocateAddress, EfiLoaderData, (UINTN)pages, &Requested);
-                        if (!EFI_ERROR(Status)) {
-                            uefi_call_wrapper(AllocCtx->ST->BootServices->FreePool, 1, Map);
-                            if (phys_out) *phys_out = (uint64_t)Requested;
-                            return (void *)(UINTN)Requested;
-                        }
-                    }
-                }
-            }
-            uefi_call_wrapper(AllocCtx->ST->BootServices->FreePool, 1, Map);
+    static EFI_GUID RngGuid =
+        { 0x3152bca5, 0xeade, 0x433d, { 0x86, 0x2e, 0xc0, 0x1c, 0xdc, 0x29, 0x1f, 0x44 } };
+    EFI_RNG_PROTOCOL *Rng = NULL;
+    EFI_STATUS Status = uefi_call_wrapper(ST->BootServices->LocateProtocol, 3,
+        &RngGuid, NULL, (VOID **)&Rng);
+    if (!EFI_ERROR(Status) && Rng) {
+        uint64_t Seed[4] = { 0, 0, 0, 0 };
+        if (!EFI_ERROR(uefi_call_wrapper(Rng->GetRNG, 4, Rng, NULL,
+                                         sizeof(Seed), (UINT8 *)Seed))) {
+            for (UINTN i = 0; i < 4; i++) kaslr_add_entropy(Seed[i]);
         }
     }
 
-    EFI_PHYSICAL_ADDRESS AnyAddr = 0;
-    Status = uefi_call_wrapper(
-        AllocCtx->ST->BootServices->AllocatePages, 4,
-        AllocateAnyPages, EfiLoaderData, (UINTN)pages, &AnyAddr);
-    if (!EFI_ERROR(Status)) {
-        if (phys_out) *phys_out = (uint64_t)AnyAddr;
-        return (void *)(UINTN)AnyAddr;
+    kaslr_add_entropy(ReadFirmwareWallClock(ST));
+    for (UINTN i = 0; i < 32; i++) {
+        uefi_call_wrapper(ST->BootServices->Stall, 1, 10);
+        (void)kaslr_get_random64();
     }
-    return NULL;
 }
 
 static void UefiElfFree(uint64_t address, size_t pages, void *ctx)
@@ -1515,19 +1553,17 @@ EFI_STATUS LoadKernelELF(
 
     memcpy(ImageCopy, KernelImage, KernelImageSize);
 
-    uint64_t kaslr_slide = kaslr_calculate_slide_range(0x10000000, 768, 0x200000);
+    SeedKaslr(ST);
 
-    UEFI_ELF_ALLOC_CTX AllocCtx = { .ST = ST, .fallback_span = 0 };
+    UEFI_ELF_ALLOC_CTX AllocCtx = { .ST = ST };
     boot_elf_load_request_t Req = {
-        .image            = ImageCopy,
-        .image_size       = (size_t)KernelImageSize,
-        .arch             = BOOT_ELF_ARCH_AUTO,
-        .dynamic_anywhere = 1,
-        .alloc_pages_at   = UefiElfAllocAt,
-        .alloc_pages_any  = UefiElfAllocAny,
-        .free_pages       = UefiElfFree,
-        .ctx              = &AllocCtx,
-        .load_slide       = kaslr_slide,
+        .image             = ImageCopy,
+        .image_size        = (size_t)KernelImageSize,
+        .arch              = BOOT_ELF_ARCH_AUTO,
+        .alloc_image       = UefiAllocImage,
+        .pick_virtual_base = UefiPickVirtualBase,
+        .free_pages        = UefiElfFree,
+        .ctx               = &AllocCtx,
     };
     boot_elf_load_result_t Result;
 
@@ -1540,11 +1576,20 @@ EFI_STATUS LoadKernelELF(
 
     *EntryPoint = Result.entry;
 
+#if defined(__x86_64__) || defined(MDE_CPU_X64)
+    Status = UefiBuildKernelMap(ST, Result.base, Result.physical_base, Result.span);
+    if (EFI_ERROR(Status)) return Status;
+#elif defined(__aarch64__)
+    /* The arm64 kernel maps itself and is entered at its physical address. */
+    *EntryPoint = Result.entry - Result.base + Result.physical_base;
+    AArch64CleanToRam(Result.physical_base, Result.span);
+#endif
+
     if (BootInfo) {
         BootInfo->KaslrEnabled   = 1;
         BootInfo->KernelVirtBase = Result.base;
-        BootInfo->KernelPhysBase = Result.base;
-        BootInfo->KernelSlide    = (Result.base >= 0x01800000) ? (Result.base - 0x01800000) : 0;
+        BootInfo->KernelPhysBase = Result.physical_base;
+        BootInfo->KernelSlide    = Result.base - Result.link_base;
     }
 
     return EFI_SUCCESS;
@@ -2182,6 +2227,10 @@ EFI_STATUS EFIAPI UefiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *ST) {
     BootInfo.BootWallClock = ReadFirmwareWallClock(ST);
 
     Status = ExitBootServicesComplete(ImageHandle, ST, &BootInfo);
+
+    #if defined(__x86_64__) || defined(MDE_CPU_X64)
+        UefiActivateKernelMap();
+    #endif
 
     #if defined(__aarch64__)
         if (read_current_el() == 2) {

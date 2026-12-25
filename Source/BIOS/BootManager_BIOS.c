@@ -150,7 +150,7 @@ typedef struct {
 } __attribute__((packed)) E820_ENTRY;
 
 static int (*g_bios_read_sector)(uint32_t, uint32_t, uint32_t, void *);
-static void (*g_bios_enter_kernel)(uint32_t, uint32_t);
+static void (*g_bios_enter_kernel)(uint64_t, uint32_t, uint32_t);
 
 static uint8_t g_sector[ISO_SECTOR_SIZE] __attribute__((aligned(16)));
 static EFI_MEMORY_DESCRIPTOR g_memory_map[128] __attribute__((aligned(16)));
@@ -565,51 +565,72 @@ static int fat32_read_file_to(BIOS_FAT32 *fs, const char *path, void *dest, uint
     return fat32_read_entry_to(fs, &entry, dest, size_out);
 }
 
-static int load_kernel_elf(void *image, uint32_t image_size, uint32_t *entry_out, uint64_t slide, uint64_t *actual_base_out) {
+static uint64_t g_kernel_pdpt[512] __attribute__((aligned(4096)));
+static uint64_t g_kernel_pd[512] __attribute__((aligned(4096)));
+
+/* Page tables for the image; bios_enter_kernel64 hangs the PDPT under the last
+   PML4 entry. kaslr_pick_virtual_base() keeps the image in one 1 GiB slot. */
+static void map_kernel_image(uint64_t virt, uint64_t phys, uint64_t span) {
+    memset(g_kernel_pdpt, 0, sizeof(g_kernel_pdpt));
+    memset(g_kernel_pd, 0, sizeof(g_kernel_pd));
+    g_kernel_pdpt[(uint32_t)(virt >> 30) & 0x1FFu] = (uint32_t)(uintptr_t)g_kernel_pd | 3u;
+    for (uint64_t off = 0; off < span; off += KASLR_IMAGE_ALIGN)
+        g_kernel_pd[(uint32_t)((virt + off) >> 21) & 0x1FFu] = (phys + off) | 0x83u;
+}
+
+/* Copies the image to phys_base and relocates it for a random virtual base. */
+static int load_kernel_elf(void *image, uint32_t image_size, uint64_t phys_base,
+                           uint64_t *entry_out, uint64_t *virt_base_out,
+                           uint64_t *slide_out) {
     Elf64_Ehdr *eh = (Elf64_Ehdr *)image;
     if (image_size < sizeof(*eh) || eh->e_ident[0] != 0x7F || eh->e_ident[1] != 'E' ||
         eh->e_ident[2] != 'L' || eh->e_ident[3] != 'F') return -1;
-    if (eh->e_phoff + ((uint64_t)eh->e_phnum * sizeof(Elf64_Phdr)) > image_size) return -1;
+    if (eh->e_machine != EM_X86_64 || eh->e_phoff + (uint64_t)eh->e_phnum * sizeof(Elf64_Phdr) > image_size) return -1;
 
     Elf64_Phdr *ph = (Elf64_Phdr *)((uint8_t *)image + eh->e_phoff);
     uint64_t min = UINT64_MAX;
+    uint64_t max = 0;
     for (uint16_t i = 0; i < eh->e_phnum; ++i) {
-        if (ph[i].p_type == PT_LOAD && ph[i].p_paddr < min) min = ph[i].p_paddr;
+        if (ph[i].p_type != PT_LOAD) continue;
+        if (ph[i].p_vaddr < min) min = ph[i].p_vaddr;
+        if (ph[i].p_vaddr + ph[i].p_memsz > max) max = ph[i].p_vaddr + ph[i].p_memsz;
     }
-    if (min == UINT64_MAX) return -1;
+    if (max <= min) return -1;
 
-    uint64_t base = min + slide;
-    uint64_t load_bias = slide;
+    uint64_t virt_base = kaslr_pick_virtual_base(max - min);
+    if (virt_base == 0) return -1;
+    uint64_t slide = virt_base - min;
 
     for (uint16_t i = 0; i < eh->e_phnum; ++i) {
         if (ph[i].p_type != PT_LOAD) continue;
         if (ph[i].p_offset + ph[i].p_filesz > image_size || ph[i].p_memsz < ph[i].p_filesz) return -1;
-        uint64_t dest = ph[i].p_paddr + load_bias;
+        uint64_t dest = phys_base + (ph[i].p_vaddr - min);
         memcpy((void *)(uintptr_t)dest, (uint8_t *)image + ph[i].p_offset, (size_t)ph[i].p_filesz);
         memset((void *)(uintptr_t)(dest + ph[i].p_filesz), 0, (size_t)(ph[i].p_memsz - ph[i].p_filesz));
     }
 
-    if (eh->e_shoff && eh->e_shnum) {
-        Elf64_Shdr *sh = (Elf64_Shdr *)((uint8_t *)image + eh->e_shoff);
+    if (eh->e_shoff != 0 && eh->e_shnum != 0) {
+        Elf64_Shdr *sh = (Elf64_Shdr *)((uint8_t *)image + (uint32_t)eh->e_shoff);
         for (uint16_t i = 0; i < eh->e_shnum; ++i) {
             if (sh[i].sh_type != SHT_RELA) continue;
-            Elf64_Rela *rela = (Elf64_Rela *)((uint8_t *)image + sh[i].sh_offset);
+            Elf64_Rela *rela = (Elf64_Rela *)((uint8_t *)image + (uint32_t)sh[i].sh_offset);
             uint64_t rela_offset = 0;
             while (rela_offset + sizeof(Elf64_Rela) <= sh[i].sh_size) {
                 Elf64_Rela *cur = (Elf64_Rela *)((uint8_t *)rela + (uint32_t)rela_offset);
                 uint32_t type = (uint32_t)(cur->r_info & 0xFFFFFFFFu);
                 if (type == R_X86_64_RELATIVE) {
-                    uint64_t target_addr = cur->r_offset + load_bias;
-                    uint64_t *target = (uint64_t *)(uintptr_t)target_addr;
-                    *target = load_bias + (uint64_t)cur->r_addend;
+                    uint64_t *target = (uint64_t *)(uintptr_t)(phys_base + (cur->r_offset - min));
+                    *target = slide + (uint64_t)cur->r_addend;
                 }
                 rela_offset += sizeof(Elf64_Rela);
             }
         }
     }
 
-    *entry_out = (uint32_t)(eh->e_entry + load_bias);
-    if (actual_base_out) *actual_base_out = base;
+    map_kernel_image(virt_base, phys_base, max - min);
+    *entry_out = eh->e_entry + slide;
+    *virt_base_out = virt_base;
+    *slide_out = slide;
     return 0;
 }
 
@@ -1210,7 +1231,7 @@ void bootmanager_bios_main(BIOS_BOOT_PARAMS *params) {
     }
 
     g_bios_read_sector = (int (*)(uint32_t, uint32_t, uint32_t, void *))params->read_sector_ptr;
-    g_bios_enter_kernel = (void (*)(uint32_t, uint32_t))params->enter_kernel_ptr;
+    g_bios_enter_kernel = (void (*)(uint64_t, uint32_t, uint32_t))params->enter_kernel_ptr;
 
     int has_kernel = 0;
     uint32_t kernel_size = 0;
@@ -1243,18 +1264,22 @@ void bootmanager_bios_main(BIOS_BOOT_PARAMS *params) {
         for (;;) hal_cpu_halt();
     }
 
-    uint32_t entry = 0;
-    uint64_t kaslr_slide = kaslr_calculate_slide_range(0x10000000, 768, 0x200000);
-    uint64_t actual_base = 0x01800000;
-    if (load_kernel_elf((void *)(uintptr_t)BIOS_KERNEL_ELF_BUFFER, kernel_size, &entry, kaslr_slide, &actual_base) != 0) {
+    /* From 0x18000000 up, clear of the low addresses the kernel reserves for
+       i386 and Windows programs. */
+    uint64_t entry = 0;
+    uint64_t virt_base = 0;
+    uint64_t slide = 0;
+    uint64_t phys_base = 0x18000000ULL + kaslr_random_below(704) * KASLR_IMAGE_ALIGN;
+    if (load_kernel_elf((void *)(uintptr_t)BIOS_KERNEL_ELF_BUFFER, kernel_size,
+                        phys_base, &entry, &virt_base, &slide) != 0) {
         for (;;) hal_cpu_halt();
     }
 
     memset(&g_boot_info, 0, sizeof(g_boot_info));
     g_boot_info.KaslrEnabled   = 1;
-    g_boot_info.KernelVirtBase = actual_base;
-    g_boot_info.KernelPhysBase = actual_base;
-    g_boot_info.KernelSlide    = (actual_base >= 0x01800000) ? (actual_base - 0x01800000) : 0;
+    g_boot_info.KernelVirtBase = virt_base;
+    g_boot_info.KernelPhysBase = phys_base;
+    g_boot_info.KernelSlide    = slide;
     g_boot_info.FrameBufferBase = params->framebuffer_base;
     g_boot_info.FrameBufferSize = params->framebuffer_size;
     g_boot_info.HorizontalResolution = params->horizontal_resolution;
@@ -1351,5 +1376,6 @@ void bootmanager_bios_main(BIOS_BOOT_PARAMS *params) {
 
     build_memory_map(params, &g_boot_info);
 
-    g_bios_enter_kernel(entry, (uint32_t)(uintptr_t)&g_boot_info);
+    g_bios_enter_kernel(entry, (uint32_t)(uintptr_t)&g_boot_info,
+                        (uint32_t)(uintptr_t)g_kernel_pdpt);
 }

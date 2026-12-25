@@ -46,7 +46,8 @@ static int arch_relative_reloc(boot_elf_arch_t arch, uint32_t type, uint16_t mac
 
 int boot_elf_load64(const boot_elf_load_request_t *req, boot_elf_load_result_t *out)
 {
-    if (!req || !out || !req->image || !req->alloc_pages_at) {
+    if (!req || !out || !req->image || !req->alloc_image ||
+        !req->pick_virtual_base) {
         return -1;
     }
     if (req->image_size < sizeof(Elf64_Ehdr)) {
@@ -99,25 +100,12 @@ int boot_elf_load64(const boot_elf_load_request_t *req, boot_elf_load_result_t *
     uint64_t aligned_max = align_up(max, ELF_PAGE_SIZE);
     size_t   pages       = (size_t)((aligned_max - aligned_min) / ELF_PAGE_SIZE);
 
-    uint64_t base      = aligned_min + req->load_slide;
-    void    *load_base = req->alloc_pages_at(base, pages, req->ctx);
-
-    if (!load_base && req->load_slide != 0) {
-        uint64_t fallback_slide = (req->load_slide / 2) & ~0x1FFFFFULL;
-        if (fallback_slide != 0 && fallback_slide != req->load_slide) {
-            base = aligned_min + fallback_slide;
-            load_base = req->alloc_pages_at(base, pages, req->ctx);
-        }
-        if (!load_base) {
-            base = aligned_min;
-            load_base = req->alloc_pages_at(base, pages, req->ctx);
-        }
+    uint64_t virtual_base = req->pick_virtual_base(pages * ELF_PAGE_SIZE, req->ctx);
+    if (virtual_base == 0) {
+        return -1;
     }
-
-    if (!load_base && eh->e_type == ET_DYN && req->dynamic_anywhere && req->alloc_pages_any) {
-        load_base = req->alloc_pages_any(pages, &base, req->ctx);
-    }
-    if (!load_base) {
+    uint64_t base = req->alloc_image(pages, req->ctx);
+    if (base == 0) {
         return -1;
     }
 
@@ -137,7 +125,7 @@ int boot_elf_load64(const boot_elf_load_request_t *req, boot_elf_load_result_t *
                (size_t)ph[i].p_filesz);
     }
 
-    uint64_t load_bias = base - aligned_min;
+    uint64_t load_bias = virtual_base - aligned_min;
     if (eh->e_shoff != 0 && eh->e_shnum != 0) {
         if (eh->e_shentsize != sizeof(Elf64_Shdr) ||
             eh->e_shoff > req->image_size ||
@@ -165,8 +153,10 @@ int boot_elf_load64(const boot_elf_load_request_t *req, boot_elf_load_result_t *
         }
     }
 
-    out->base  = base;
+    out->base  = virtual_base;
+    out->physical_base = base;
+    out->link_base = aligned_min;
     out->span  = pages * ELF_PAGE_SIZE;
-    out->entry = base + (eh->e_entry - aligned_min);
+    out->entry = virtual_base + (eh->e_entry - aligned_min);
     return 0;
 }

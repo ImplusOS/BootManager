@@ -14,18 +14,20 @@ typedef struct {
     void *image;
     size_t image_size;
     boot_elf_arch_t arch;
-    int dynamic_anywhere;
-    void *(*alloc_pages_at)(uint64_t address, size_t pages, void *ctx);
-    void *(*alloc_pages_any)(size_t pages, uint64_t *phys_out, void *ctx);
+    /* Picks and allocates the RAM the image goes to; 0 on failure. */
+    uint64_t (*alloc_image)(size_t pages, void *ctx);
+    /* Picks the address the image will run at, page aligned; 0 on failure. */
+    uint64_t (*pick_virtual_base)(uint64_t span, void *ctx);
     void (*free_pages)(uint64_t address, size_t pages, void *ctx);
     void *ctx;
-    uint64_t load_slide;
 } boot_elf_load_request_t;
 
 typedef struct {
-    uint64_t base;
+    uint64_t base;            /* virtual */
+    uint64_t physical_base;
+    uint64_t link_base;
     uint64_t span;
-    uint64_t entry;
+    uint64_t entry;           /* virtual */
 } boot_elf_load_result_t;
 
 int boot_elf_load64(const boot_elf_load_request_t *req, boot_elf_load_result_t *out);
