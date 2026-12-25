@@ -157,8 +157,8 @@ static EFI_MEMORY_DESCRIPTOR g_memory_map[128] __attribute__((aligned(16)));
 
 static BOOT_INFO g_boot_info __attribute__((aligned(16)));
 
-#include "Interfaces/hal_io.h"
-#include "Interfaces/hal_cpu.h"
+#include "Interfaces/HAL_IO.h"
+#include "Interfaces/HAL_CPU.h"
 
 static inline void outb(uint16_t port, uint8_t value) {
     hal_io_out8(port, value);
