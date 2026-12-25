@@ -27,8 +27,7 @@ typedef struct {
     char CPUName[64];
     char Manufacturer[64];
     char ProductName[64];
-
-    /* ACPI BGRT discovery result (zeroed when no usable BGRT). */
+    
     uint64_t BgrtImageAddress;
     uint32_t BgrtImageOffsetX;
     uint32_t BgrtImageOffsetY;

@@ -4,15 +4,6 @@
 #include <stdint.h>
 #include <stddef.h>
 
-/*
- * ACPI BGRT (Boot Graphics Resource Table), ACPI 6.x section 5.2.23.
- *
- * The table describes the bitmap the firmware displayed during POST. The
- * image itself starts with a BITMAPINFOHEADER (a DIB with no 14-byte BMP file
- * header), is uncompressed 24-bpp BGR or 32-bpp BGRX, and its top-left
- * corner is placed at (ImageOffsetX, ImageOffsetY) relative to the screen.
- */
-
 typedef struct {
     uint8_t  Signature[4];
     uint32_t Length;
@@ -61,7 +52,6 @@ typedef struct {
 #define BGRT_IMAGE_TYPE_BITMAP  0x00u
 #define BGRT_BITMAP_BI_RGB      0x00u
 
-/* Reject absurd firmware images before mapping/allocating for them. */
 #define BGRT_MAX_IMAGE_BYTES    (64ULL * 1024ULL * 1024ULL)
 #define BGRT_MAX_DIMENSION      16384u
 #define BGRT_MAX_HEADER_BYTES   1024u
@@ -128,11 +118,6 @@ static inline int bgrt_table_is_valid(const BGRT_TABLE *table)
     return bgrt_checksum8(table, table->Length) == 0u;
 }
 
-/*
- * Parses and validates the fixed part of a BGRT DIB header. Only the first
- * sizeof(BGRT_BITMAP_HEADER) bytes of `image` are read. Computes the full
- * image byte size but does not require the pixel data to be mapped yet.
- */
 static inline int bgrt_parse_bitmap_header(const void *image,
                                            bgrt_bitmap_info_t *out)
 {
@@ -190,11 +175,6 @@ static inline int bgrt_parse_bitmap_header(const void *image,
     return 1;
 }
 
-/*
- * Parses a BGRT DIB and checks that `available_bytes` cover the whole header
- * plus pixel data. On success `out->pixels` points at pixel row 0 (bottom row
- * unless top_down) without padding stripped.
- */
 static inline int bgrt_parse_bitmap(const void *image,
                                     uint64_t available_bytes,
                                     bgrt_bitmap_info_t *out)
@@ -209,7 +189,6 @@ static inline int bgrt_parse_bitmap(const void *image,
     return 1;
 }
 
-/* Byte offsets of the BGRT table fields, for unaligned-safe readers. */
 #define BGRT_OFF_IMAGE_ADDRESS 40u
 #define BGRT_OFF_IMAGE_OFFSET_X 48u
 #define BGRT_OFF_IMAGE_OFFSET_Y 52u
