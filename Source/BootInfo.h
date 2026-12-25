@@ -37,7 +37,7 @@ typedef struct {
 #pragma pack(push, 1)
 typedef struct {
 #if defined(__i386__)
-    uint64_t MemoryMap;     /* a pointer in the kernel, which is 64-bit */
+    uint64_t MemoryMap;
 #else
     void    *MemoryMap;
 #endif

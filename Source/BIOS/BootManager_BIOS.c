@@ -15,7 +15,6 @@
 #define PAGE_SIZE 4096u
 #define FOUR_GIB  0x100000000ULL
 
-/* The kernel is 64-bit; this is the layout it reads. */
 _Static_assert(offsetof(BOOT_INFO, MemoryMapSize) == 8u, "BOOT_INFO layout");
 
 typedef struct {
@@ -44,8 +43,6 @@ static double fabs(double x) { return (x < 0) ? -x : x; }
 static double floor(double x) { return (double)(int)x; }
 static double ceil(double x) { return (double)(int)(x + 0.999999); }
 
-/* Everything handed to the kernel comes from the top of the RAM below 4 GiB, away
-   from the low addresses it wants free. g_heap_top is exclusive. */
 static uint32_t g_heap_floor;
 static uint32_t g_heap_low;
 static uint32_t g_heap_top;
@@ -377,7 +374,6 @@ static int is_fat32_partition(uint8_t type) {
     return type == 0x0B || type == 0x0C || type == 0x1B || type == 0x1C || type == 0xEF;
 }
 
-/* First sector of the EFI System Partition, 0 when the disk has no GPT or none. */
 static uint64_t gpt_find_esp(uint8_t drive) {
     static const uint8_t esp_type[16] = {
         0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11,
@@ -598,14 +594,12 @@ static int fat32_iterate_directory(BIOS_FAT32 *fs, uint32_t dir_cluster, fat32_d
 }
 
 
-/* dest has room for the size rounded up to whole sectors, as bios_malloc gives. */
 static int fat32_read_entry_to(BIOS_FAT32 *fs, FAT32_DIR_ENTRY *entry, void *dest) {
     uint8_t *dst = (uint8_t *)dest;
     uint32_t sectors = entry->FileSize / SECTOR_SIZE + (entry->FileSize % SECTOR_SIZE != 0u);
     uint32_t cluster = entry_cluster(entry);
     while (sectors > 0) {
         if (cluster < 2u || cluster >= 0x0FFFFFF8u) return -1;
-        /* Join the clusters that follow each other on disk. */
         const uint32_t first = cluster;
         uint32_t run = 0;
         do {
@@ -699,8 +693,6 @@ static uint32_t g_e820_count;
 
 #define E820_USABLE 1u
 
-/* Take the heap from the highest range below 4 GiB that has a comfortable size,
-   or from the largest one. */
 static void init_heap(void) {
     uint32_t best_base = 0, best_end = 0;
     const uint32_t enough = 64u << 20;
@@ -733,8 +725,6 @@ static void add_memory(uint32_t type, uint64_t base, uint64_t end) {
     d->NumberOfPages = (end - base) >> 12;
 }
 
-/* Add base..end without the parts that other E820 entries reserve and without
-   the heap, the entry after the last. */
 static void add_free_memory(uint64_t base, uint64_t end, uint32_t hole) {
     for (; hole <= g_e820_count && base < end; ++hole) {
         uint64_t from = g_heap_low, to = g_heap_top;
@@ -783,8 +773,6 @@ static uint32_t image_slots(const BIOS_MEMORY_DESCRIPTOR *d, uint64_t low, uint6
     return (uint32_t)((end - start - span) >> 21) + 1u;
 }
 
-/* A random place in free RAM for the kernel image, 0 if there is none. The
-   ranges are those of the UEFI boot manager. */
 static uint64_t pick_kernel_base(uint64_t span) {
     static const struct { uint32_t low; uint64_t high; } ranges[] = {
         { 0x18000000u, 0x7FE00000ULL },
@@ -809,8 +797,6 @@ static uint64_t pick_kernel_base(uint64_t span) {
     return 0;
 }
 
-/* Identity-map the first 4 GiB and all RAM, and the kernel image in the last
-   512 GiB. The kernel uses these tables until it has its own. */
 static uint32_t build_page_tables(void) {
     uint64_t top = FOUR_GIB;
     for (uint32_t i = 0; i < g_e820_count; ++i) {
@@ -1382,7 +1368,6 @@ static BIOS_FAT32 g_fat32;
 static BIOS_ISO9660 g_iso;
 static int g_is_iso;
 
-/* Read a whole file of the boot volume into new memory. */
 static void *load_file(const char *path, uint32_t *size_out) {
     void *buffer = NULL;
     if (g_is_iso) {
@@ -1459,8 +1444,6 @@ void bootmanager_bios_main(BIOS_BOOT_PARAMS *params) {
     g_boot_info.AcpiRsdpSize = rsdp_len;
     g_boot_info.AcpiRsdpRevision = rsdp_rev;
 
-    /* int 13h does not say which kind of controller the disk is on, so the
-       kernel looks for the volume on all of them. */
     g_boot_info.BootDriveType = BOOT_DRIVE_TYPE_UNKNOWN;
 
     const uint32_t BootBackground = 0x000000;
@@ -1485,8 +1468,6 @@ void bootmanager_bios_main(BIOS_BOOT_PARAMS *params) {
 
     load_drivers();
 
-    /* The last allocation: the memory map and the place of the kernel image
-       depend on what the heap covers. */
     const uint32_t pml4 = build_page_tables();
     if (pml4 == 0) {
         bios_fail("not enough memory");

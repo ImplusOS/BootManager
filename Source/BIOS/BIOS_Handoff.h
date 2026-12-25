@@ -7,8 +7,6 @@
 #define BIOS_BOOT_INFO_ADDRESS     0x00007000u
 #define BIOS_MEMORY_MAP_ADDRESS    0x00007200u
 
-/* Where Tools/fat_image.py puts the BIOS boot code: the sectors between the GPT
-   and the first partition. Same values in Stage2_Constants.inc. */
 #define BIOS_BOOTMANAGER_LBA       98u
 #define BIOS_BOOTMANAGER_ADDRESS   0x00010000u
 #define BIOS_BOOTMANAGER_MAX_SIZE  0x00060000u
@@ -42,7 +40,6 @@ typedef struct {
     uint32_t enter_kernel_ptr;
 } BIOS_BOOT_PARAMS;
 
-/* At the start of the boot manager binary (BIOSMain_Entry.asm). */
 typedef struct {
     uint8_t  jump[4];
     uint32_t magic;
@@ -66,7 +63,6 @@ static inline uint8_t bios_in8(uint16_t port)
     return value;
 }
 
-/* Report on COM1 and stop. */
 static inline __attribute__((noreturn)) void bios_fail(const char *message)
 {
     static const char prefix[] = "ImplusOS BIOS boot: ";
