@@ -12,6 +12,24 @@
 #include "../ElfDefs.h"
 #include "../Core/KASLR_RNG.h"
 
+#define PAGE_SIZE 4096u
+#define FOUR_GIB  0x100000000ULL
+
+/* The kernel is 64-bit; this is the layout it reads. */
+_Static_assert(offsetof(BOOT_INFO, MemoryMapSize) == 8u, "BOOT_INFO layout");
+
+typedef struct {
+    uint32_t Type;
+    uint32_t Pad;
+    uint64_t PhysicalStart;
+    uint64_t VirtualStart;
+    uint64_t NumberOfPages;
+    uint64_t Attribute;
+} BIOS_MEMORY_DESCRIPTOR;
+_Static_assert(sizeof(BIOS_MEMORY_DESCRIPTOR) == 40u, "memory descriptor layout");
+
+#define EFI_LOADER_DATA_MEMORY 2u
+
 static double sqrt(double x) {
     if (x <= 0) return 0;
     double r = x;
@@ -26,12 +44,18 @@ static double fabs(double x) { return (x < 0) ? -x : x; }
 static double floor(double x) { return (double)(int)x; }
 static double ceil(double x) { return (double)(int)(x + 0.999999); }
 
-static uint32_t g_alloc_ptr = 0x04000000;
+/* Everything handed to the kernel comes from the top of the RAM below 4 GiB, away
+   from the low addresses it wants free. g_heap_top is exclusive. */
+static uint32_t g_heap_floor;
+static uint32_t g_heap_low;
+static uint32_t g_heap_top;
+
 static void *bios_malloc(size_t size) {
-    if (size == 0) return NULL;
-    void *ptr = (void *)(uintptr_t)g_alloc_ptr;
-    g_alloc_ptr = (g_alloc_ptr + size + 4095) & ~4095u;
-    return ptr;
+    if (size == 0 || size > g_heap_low - g_heap_floor) return NULL;
+    uint32_t address = (g_heap_low - size) & ~(PAGE_SIZE - 1u);
+    if (address < g_heap_floor) return NULL;
+    g_heap_low = address;
+    return (void *)(uintptr_t)address;
 }
 static void bios_free(void *ptr) { (void)ptr; }
 
@@ -58,7 +82,12 @@ static void bios_free(void *ptr) { (void)ptr; }
 #define STBTT__NOTUSED(v) (void)sizeof(v)
 #define STB_TRUETYPE_NO_MATH
 
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#pragma GCC diagnostic ignored "-Wempty-body"
 #include "../../../Vendor/Header/stb_truetype.h"
+#pragma GCC diagnostic pop
 
 #pragma pack(push, 1)
 typedef struct {
@@ -149,32 +178,35 @@ typedef struct {
     uint32_t attr;
 } __attribute__((packed)) E820_ENTRY;
 
-static int (*g_bios_read_sector)(uint32_t, uint32_t, uint32_t, void *);
-static void (*g_bios_enter_kernel)(uint64_t, uint32_t, uint32_t);
+static bios_read_sectors_fn g_bios_read_sectors;
 
 static uint8_t g_sector[ISO_SECTOR_SIZE] __attribute__((aligned(16)));
-static EFI_MEMORY_DESCRIPTOR g_memory_map[128] __attribute__((aligned(16)));
+static uint8_t g_fat_sector[SECTOR_SIZE] __attribute__((aligned(16)));
+static uint64_t g_fat_sector_lba;
+
+#define MEMORY_MAP_MAX 256u
+static BIOS_MEMORY_DESCRIPTOR g_memory_map[MEMORY_MAP_MAX] __attribute__((aligned(16)));
 
 static BOOT_INFO g_boot_info __attribute__((aligned(16)));
 
-#include "Interfaces/HAL_IO.h"
-#include "Interfaces/HAL_CPU.h"
-
-static inline void outb(uint16_t port, uint8_t value) {
-    hal_io_out8(port, value);
-}
-
-static inline uint8_t inb(uint16_t port) {
-    return hal_io_in8(port);
-}
-
-static int read_sector(BIOS_FAT32 *fs, uint64_t sector, void *buffer) {
-    uint64_t lba = fs->partition_lba + sector;
-    return g_bios_read_sector(fs->boot_drive, (uint32_t)lba, (uint32_t)(lba >> 32), buffer);
+static int read_sectors(uint8_t drive, uint64_t lba, uint32_t count, void *buffer) {
+    uint8_t *dst = (uint8_t *)buffer;
+    while (count > 0) {
+        uint32_t n = count < BIOS_READ_MAX_SECTORS ? count : BIOS_READ_MAX_SECTORS;
+        if (g_bios_read_sectors(drive, (uint32_t)lba, (uint32_t)(lba >> 32), n, dst) != 0) return -1;
+        dst += n * SECTOR_SIZE;
+        lba += n;
+        count -= n;
+    }
+    return 0;
 }
 
 static int read_absolute(uint8_t drive, uint64_t lba, void *buffer) {
-    return g_bios_read_sector(drive, (uint32_t)lba, (uint32_t)(lba >> 32), buffer);
+    return read_sectors(drive, lba, 1, buffer);
+}
+
+static int read_sector(BIOS_FAT32 *fs, uint64_t sector, void *buffer) {
+    return read_absolute(fs->boot_drive, fs->partition_lba + sector, buffer);
 }
 
 static char bios_tolower(char c) {
@@ -345,6 +377,37 @@ static int is_fat32_partition(uint8_t type) {
     return type == 0x0B || type == 0x0C || type == 0x1B || type == 0x1C || type == 0xEF;
 }
 
+/* First sector of the EFI System Partition, 0 when the disk has no GPT or none. */
+static uint64_t gpt_find_esp(uint8_t drive) {
+    static const uint8_t esp_type[16] = {
+        0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11,
+        0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B
+    };
+    if (read_absolute(drive, 1, g_sector) != 0 ||
+        memcmp(g_sector, "EFI PART", 8) != 0) return 0;
+
+    uint64_t entries_lba;
+    uint32_t count, size;
+    memcpy(&entries_lba, g_sector + 72, sizeof(entries_lba));
+    memcpy(&count, g_sector + 80, sizeof(count));
+    memcpy(&size, g_sector + 84, sizeof(size));
+    if (size < 128u || size > SECTOR_SIZE || (size & (size - 1u)) != 0u) return 0;
+    if (count > 128u) count = 128u;
+
+    const uint32_t per_sector = SECTOR_SIZE / size;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (i % per_sector == 0 &&
+            read_absolute(drive, entries_lba + i / per_sector, g_sector) != 0) return 0;
+        const uint8_t *entry = g_sector + (i % per_sector) * size;
+        if (memcmp(entry, esp_type, sizeof(esp_type)) == 0) {
+            uint64_t first;
+            memcpy(&first, entry + 32, sizeof(first));
+            return first;
+        }
+    }
+    return 0;
+}
+
 static int fat32_init(BIOS_FAT32 *fs, const BIOS_BOOT_PARAMS *params) {
     memset(fs, 0, sizeof(*fs));
     fs->boot_drive = params->boot_drive;
@@ -360,9 +423,7 @@ static int fat32_init(BIOS_FAT32 *fs, const BIOS_BOOT_PARAMS *params) {
         }
     }
 
-    if (partition_lba == 0) {
-        partition_lba = 0;
-    }
+    if (partition_lba == 0) partition_lba = gpt_find_esp(fs->boot_drive);
 
     fs->partition_lba = partition_lba;
     if (read_absolute(fs->boot_drive, fs->partition_lba, g_sector) != 0) return -1;
@@ -385,8 +446,13 @@ static int fat32_next_cluster(BIOS_FAT32 *fs, uint32_t cluster, uint32_t *next) 
     uint32_t fat_offset = cluster * 4u;
     uint32_t sector = fs->bpb.reserved_sectors + (fat_offset / fs->bpb.bytes_per_sector);
     uint32_t offset = fat_offset % fs->bpb.bytes_per_sector;
-    if (read_sector(fs, sector, g_sector) != 0) return -1;
-    *next = (*(uint32_t *)(g_sector + offset)) & 0x0FFFFFFFu;
+    uint64_t lba = fs->partition_lba + sector;
+    if (g_fat_sector_lba != lba) {
+        g_fat_sector_lba = 0;
+        if (read_absolute(fs->boot_drive, lba, g_fat_sector) != 0) return -1;
+        g_fat_sector_lba = lba;
+    }
+    *next = (*(uint32_t *)(g_fat_sector + offset)) & 0x0FFFFFFFu;
     return 0;
 }
 
@@ -404,13 +470,6 @@ static int path_component_equal(const char *a, const char *b) {
     }
     return *a == 0 && *b == 0;
 }
-
-static void AppendString(char *dst, const char *src) {
-    while (*dst) dst++;
-    while (*src) *dst++ = *src++;
-    *dst = 0;
-}
-
 
 static void lfn_copy_chars(char *lfn, int order, const FAT32_LFN_ENTRY *e) {
     int base = (order - 1) * 13;
@@ -539,30 +598,30 @@ static int fat32_iterate_directory(BIOS_FAT32 *fs, uint32_t dir_cluster, fat32_d
 }
 
 
-static int fat32_read_entry_to(BIOS_FAT32 *fs, FAT32_DIR_ENTRY *entry, void *dest, uint32_t *size_out) {
+/* dest has room for the size rounded up to whole sectors, as bios_malloc gives. */
+static int fat32_read_entry_to(BIOS_FAT32 *fs, FAT32_DIR_ENTRY *entry, void *dest) {
     uint8_t *dst = (uint8_t *)dest;
-    uint32_t remaining = entry->FileSize;
+    uint32_t sectors = entry->FileSize / SECTOR_SIZE + (entry->FileSize % SECTOR_SIZE != 0u);
     uint32_t cluster = entry_cluster(entry);
-    while (remaining > 0 && cluster < 0x0FFFFFF8u) {
-        uint32_t first = cluster_first_sector(fs, cluster);
-        for (uint32_t s = 0; s < fs->bpb.sectors_per_cluster && remaining > 0; ++s) {
-            if (read_sector(fs, first + s, g_sector) != 0) return -1;
-            uint32_t copy = remaining < SECTOR_SIZE ? remaining : SECTOR_SIZE;
-            memcpy(dst, g_sector, copy);
-            dst += copy;
-            remaining -= copy;
-        }
-        if (remaining > 0 && fat32_next_cluster(fs, cluster, &cluster) != 0) return -1;
+    while (sectors > 0) {
+        if (cluster < 2u || cluster >= 0x0FFFFFF8u) return -1;
+        /* Join the clusters that follow each other on disk. */
+        const uint32_t first = cluster;
+        uint32_t run = 0;
+        do {
+            run += fs->bpb.sectors_per_cluster;
+            if (run >= sectors) {
+                run = sectors;
+                break;
+            }
+            if (fat32_next_cluster(fs, cluster, &cluster) != 0) return -1;
+        } while (cluster == first + run / fs->bpb.sectors_per_cluster);
+        if (read_sectors(fs->boot_drive, fs->partition_lba + cluster_first_sector(fs, first),
+                         run, dst) != 0) return -1;
+        dst += run * SECTOR_SIZE;
+        sectors -= run;
     }
-    if (size_out) *size_out = entry->FileSize;
     return 0;
-}
-
-static int fat32_read_file_to(BIOS_FAT32 *fs, const char *path, void *dest, uint32_t *size_out) {
-    FAT32_DIR_ENTRY entry;
-    if (fat32_find_path(fs, path, &entry) != 0) return -1;
-    if (entry.Attr & 0x10u) return -1;
-    return fat32_read_entry_to(fs, &entry, dest, size_out);
 }
 
 static uint64_t g_kernel_pdpt[512] __attribute__((aligned(4096)));
@@ -576,8 +635,10 @@ static void map_kernel_image(uint64_t virt, uint64_t phys, uint64_t span) {
         g_kernel_pd[(uint32_t)((virt + off) >> 21) & 0x1FFu] = (phys + off) | 0x83u;
 }
 
-static int load_kernel_elf(void *image, uint32_t image_size, uint64_t phys_base,
-                           uint64_t *entry_out, uint64_t *virt_base_out,
+static uint64_t pick_kernel_base(uint64_t span);
+
+static int load_kernel_elf(void *image, uint32_t image_size, uint64_t *entry_out,
+                           uint64_t *phys_base_out, uint64_t *virt_base_out,
                            uint64_t *slide_out) {
     Elf64_Ehdr *eh = (Elf64_Ehdr *)image;
     if (image_size < sizeof(*eh) || eh->e_ident[0] != 0x7F || eh->e_ident[1] != 'E' ||
@@ -595,7 +656,8 @@ static int load_kernel_elf(void *image, uint32_t image_size, uint64_t phys_base,
     if (max <= min) return -1;
 
     uint64_t virt_base = kaslr_pick_virtual_base(max - min);
-    if (virt_base == 0) return -1;
+    uint64_t phys_base = pick_kernel_base(max - min);
+    if (virt_base == 0 || phys_base == 0) return -1;
     uint64_t slide = virt_base - min;
 
     for (uint16_t i = 0; i < eh->e_phnum; ++i) {
@@ -626,49 +688,158 @@ static int load_kernel_elf(void *image, uint32_t image_size, uint64_t phys_base,
 
     map_kernel_image(virt_base, phys_base, max - min);
     *entry_out = eh->e_entry + slide;
+    *phys_base_out = phys_base;
     *virt_base_out = virt_base;
     *slide_out = slide;
     return 0;
 }
 
-static void build_memory_map(const BIOS_BOOT_PARAMS *params, BOOT_INFO *bi) {
-    E820_ENTRY *e820 = (E820_ENTRY *)(uintptr_t)(uint32_t)params->e820_map;
-    uint32_t count = params->e820_count;
-    if (count > 127) count = 127;
-    uint32_t out = 0;
-    for (uint32_t i = 0; i < count && out < 127; ++i) {
-        uint64_t base = e820[i].base;
-        uint64_t length = e820[i].length;
-        if (base >= 0x100000000ULL) continue;
-        if (base + length > 0x100000000ULL) {
-            length = 0x100000000ULL - base;
+static const E820_ENTRY *g_e820;
+static uint32_t g_e820_count;
+
+#define E820_USABLE 1u
+
+/* Take the heap from the highest range below 4 GiB that has a comfortable size,
+   or from the largest one. */
+static void init_heap(void) {
+    uint32_t best_base = 0, best_end = 0;
+    const uint32_t enough = 64u << 20;
+    for (uint32_t i = 0; i < g_e820_count; ++i) {
+        uint64_t base = g_e820[i].base, end = base + g_e820[i].length;
+        if (g_e820[i].type != E820_USABLE || base >= FOUR_GIB) continue;
+        if (base < 0x100000u) base = 0x100000u;
+        if (end >= FOUR_GIB) end = FOUR_GIB - PAGE_SIZE;
+        base = (base + PAGE_SIZE - 1u) & ~(uint64_t)(PAGE_SIZE - 1u);
+        end &= ~(uint64_t)(PAGE_SIZE - 1u);
+        if (end <= base) continue;
+        const uint32_t size = (uint32_t)(end - base), best = best_end - best_base;
+        if (size >= enough ? best < enough || end > best_end : size > best) {
+            best_base = (uint32_t)base;
+            best_end = (uint32_t)end;
         }
-        if (length < 4096u) continue;
+    }
+    g_heap_floor = best_base;
+    g_heap_top = g_heap_low = best_end;
+}
 
-        g_memory_map[out].Type = (e820[i].type == 1) ? EFI_CONVENTIONAL_MEMORY : EFI_RESERVED_MEMORY_TYPE;
-        g_memory_map[out].Pad = 0;
-        g_memory_map[out].PhysicalStart = base;
-        g_memory_map[out].VirtualStart = 0;
-        g_memory_map[out].NumberOfPages = length >> 12;
-        g_memory_map[out].Attribute = 0;
-        ++out;
+static uint32_t g_memory_map_count;
+
+static void add_memory(uint32_t type, uint64_t base, uint64_t end) {
+    if (end <= base || g_memory_map_count >= MEMORY_MAP_MAX) return;
+    BIOS_MEMORY_DESCRIPTOR *d = &g_memory_map[g_memory_map_count++];
+    memset(d, 0, sizeof(*d));
+    d->Type = type;
+    d->PhysicalStart = base;
+    d->NumberOfPages = (end - base) >> 12;
+}
+
+/* Add base..end without the parts that other E820 entries reserve and without
+   the heap, the entry after the last. */
+static void add_free_memory(uint64_t base, uint64_t end, uint32_t hole) {
+    for (; hole <= g_e820_count && base < end; ++hole) {
+        uint64_t from = g_heap_low, to = g_heap_top;
+        if (hole < g_e820_count) {
+            if (g_e820[hole].type == E820_USABLE || g_e820[hole].length == 0u) continue;
+            from = g_e820[hole].base & ~(uint64_t)(PAGE_SIZE - 1u);
+            to = (g_e820[hole].base + g_e820[hole].length + PAGE_SIZE - 1u) &
+                 ~(uint64_t)(PAGE_SIZE - 1u);
+        }
+        if (to <= base || from >= end) continue;
+        if (from > base) add_free_memory(base, from, hole + 1u);
+        base = to;
+    }
+    add_memory(EFI_CONVENTIONAL_MEMORY, base, end);
+}
+
+static void build_memory_map(BOOT_INFO *bi) {
+    g_memory_map_count = 0;
+    add_memory(EFI_LOADER_DATA_MEMORY, g_heap_low, g_heap_top);
+    for (uint32_t i = 0; i < g_e820_count; ++i) {
+        const uint64_t base = g_e820[i].base, end = base + g_e820[i].length;
+        if (g_e820[i].type == E820_USABLE) {
+            add_free_memory((base + PAGE_SIZE - 1u) & ~(uint64_t)(PAGE_SIZE - 1u),
+                            end & ~(uint64_t)(PAGE_SIZE - 1u), 0);
+        } else {
+            add_memory(EFI_RESERVED_MEMORY_TYPE, base & ~(uint64_t)(PAGE_SIZE - 1u),
+                       (end + PAGE_SIZE - 1u) & ~(uint64_t)(PAGE_SIZE - 1u));
+        }
     }
 
-    if (g_alloc_ptr > 0x04000000u && out < 128) {
-        uint64_t heap_pages = ((uint64_t)(g_alloc_ptr - 0x04000000u) + 4095ULL) >> 12;
-        g_memory_map[out].Type          = EFI_RESERVED_MEMORY_TYPE;
-        g_memory_map[out].Pad           = 0;
-        g_memory_map[out].PhysicalStart = 0x04000000ULL;
-        g_memory_map[out].VirtualStart  = 0;
-        g_memory_map[out].NumberOfPages = heap_pages;
-        g_memory_map[out].Attribute     = 0;
-        ++out;
-    }
-
-    void* ptr = (void*)(uintptr_t)bi->MemoryMap;
-    bi->MemoryMapSize = out * sizeof(EFI_MEMORY_DESCRIPTOR);
-    bi->MemoryMapDescriptorSize = sizeof(EFI_MEMORY_DESCRIPTOR);
+    bi->MemoryMap = (uint32_t)(uintptr_t)g_memory_map;
+    bi->MemoryMapSize = g_memory_map_count * sizeof(BIOS_MEMORY_DESCRIPTOR);
+    bi->MemoryMapDescriptorSize = sizeof(BIOS_MEMORY_DESCRIPTOR);
     bi->MemoryMapDescriptorVersion = 1;
+}
+
+static uint32_t image_slots(const BIOS_MEMORY_DESCRIPTOR *d, uint64_t low, uint64_t high,
+                            uint64_t span, uint64_t *first) {
+    if (d->Type != EFI_CONVENTIONAL_MEMORY) return 0;
+    uint64_t start = d->PhysicalStart, end = start + (d->NumberOfPages << 12);
+    if (start < low) start = low;
+    if (end > high) end = high;
+    start = (start + KASLR_IMAGE_ALIGN - 1u) & ~(KASLR_IMAGE_ALIGN - 1u);
+    if (end < start || end - start < span) return 0;
+    *first = start;
+    return (uint32_t)((end - start - span) >> 21) + 1u;
+}
+
+/* A random place in free RAM for the kernel image, 0 if there is none. The
+   ranges are those of the UEFI boot manager. */
+static uint64_t pick_kernel_base(uint64_t span) {
+    static const struct { uint32_t low; uint64_t high; } ranges[] = {
+        { 0x18000000u, 0x7FE00000ULL },
+        { 0x18000000u, FOUR_GIB },
+        { 0x01000000u, FOUR_GIB },
+    };
+    span = (span + KASLR_IMAGE_ALIGN - 1u) & ~(KASLR_IMAGE_ALIGN - 1u);
+    for (uint32_t r = 0; r < sizeof(ranges) / sizeof(ranges[0]); ++r) {
+        uint64_t first = 0;
+        uint32_t slots = 0;
+        for (uint32_t i = 0; i < g_memory_map_count; ++i)
+            slots += image_slots(&g_memory_map[i], ranges[r].low, ranges[r].high, span, &first);
+        if (slots == 0) continue;
+        uint32_t pick = (uint32_t)kaslr_random_below(slots);
+        for (uint32_t i = 0; i < g_memory_map_count; ++i) {
+            uint32_t here = image_slots(&g_memory_map[i], ranges[r].low, ranges[r].high,
+                                        span, &first);
+            if (pick < here) return first + (uint64_t)pick * KASLR_IMAGE_ALIGN;
+            pick -= here;
+        }
+    }
+    return 0;
+}
+
+/* Identity-map the first 4 GiB and all RAM, and the kernel image in the last
+   512 GiB. The kernel uses these tables until it has its own. */
+static uint32_t build_page_tables(void) {
+    uint64_t top = FOUR_GIB;
+    for (uint32_t i = 0; i < g_e820_count; ++i) {
+        const uint64_t end = g_e820[i].base + g_e820[i].length;
+        if (g_e820[i].type == E820_USABLE && end > top) top = end;
+    }
+    uint32_t gigabytes = (uint32_t)((top + 0x3FFFFFFFu) >> 30);
+    if (gigabytes > 512u) gigabytes = 512u;
+
+    uint64_t *tables = bios_malloc((2u + gigabytes) * PAGE_SIZE);
+    if (!tables) return 0;
+    uint64_t *pml4 = tables, *pdpt = tables + 512, *pd = tables + 1024;
+    memset(tables, 0, 2u * PAGE_SIZE);
+    pml4[0] = (uint32_t)(uintptr_t)pdpt | 3u;
+    pml4[511] = (uint32_t)(uintptr_t)g_kernel_pdpt | 3u;
+    for (uint32_t g = 0; g < gigabytes; ++g)
+        pdpt[g] = (uint32_t)(uintptr_t)(pd + g * 512u) | 3u;
+    for (uint32_t i = 0; i < gigabytes * 512u; ++i)
+        pd[i] = ((uint64_t)i << 21) | 0x83u;
+    return (uint32_t)(uintptr_t)pml4;
+}
+
+static int cpu_has_long_mode(void) {
+    uint32_t eax = 0x80000000u, ebx, ecx, edx;
+    __asm__ volatile("cpuid" : "+a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx));
+    if (eax < 0x80000001u) return 0;
+    eax = 0x80000001u;
+    __asm__ volatile("cpuid" : "+a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx));
+    return (edx & (1u << 29)) != 0u;
 }
 
 static void on_driver_found(BIOS_FAT32 *fs, const char *name, FAT32_DIR_ENTRY *entry) {
@@ -686,7 +857,7 @@ static void on_driver_found(BIOS_FAT32 *fs, const char *name, FAT32_DIR_ENTRY *e
     void *buffer = bios_malloc(size);
     if (!buffer) return;
     
-    if (fat32_read_entry_to(fs, entry, buffer, NULL) == 0) {
+    if (fat32_read_entry_to(fs, entry, buffer) == 0) {
         UINTN idx = g_boot_info.LoadedFileCount++;
         int p = 0;
         for (; name[p] && p < LOADED_FILE_NAME_MAX - 1; p++) {
@@ -798,21 +969,6 @@ static void DrawBMPBuffer(const void *Buffer, uint32_t Size, uint32_t Background
             }
         }
     }
-}
-
-static void DisplayBMP(BIOS_FAT32 *fs, uint32_t Background) {
-    if (!g_boot_info.FrameBufferBase) return;
-
-    FAT32_DIR_ENTRY entry;
-    if (fat32_find_path(fs, "/BootManager/Resource/Images/BootLogo.bmp", &entry) != 0) return;
-
-    uint32_t size = entry.FileSize;
-    void *Buffer = bios_malloc(size);
-    if (!Buffer) return;
-
-    if (fat32_read_entry_to(fs, &entry, Buffer, NULL) == 0)
-        DrawBMPBuffer(Buffer, size, Background);
-    bios_free(Buffer);
 }
 
 typedef struct {
@@ -1222,155 +1378,127 @@ static void on_driver_found_iso(BIOS_ISO9660 *fs, const char *name, uint32_t lba
 }
 
 
+static BIOS_FAT32 g_fat32;
+static BIOS_ISO9660 g_iso;
+static int g_is_iso;
+
+/* Read a whole file of the boot volume into new memory. */
+static void *load_file(const char *path, uint32_t *size_out) {
+    void *buffer = NULL;
+    if (g_is_iso) {
+        uint32_t lba, size;
+        if (iso_find_path(&g_iso, path, &lba, &size) != 0) return NULL;
+        buffer = bios_malloc(size);
+        if (!buffer || iso_read_file_to(&g_iso, path, buffer, size_out) != 0) return NULL;
+    } else {
+        FAT32_DIR_ENTRY entry;
+        if (fat32_find_path(&g_fat32, path, &entry) != 0 || (entry.Attr & 0x10u)) return NULL;
+        buffer = bios_malloc(entry.FileSize);
+        if (!buffer || fat32_read_entry_to(&g_fat32, &entry, buffer) != 0) return NULL;
+        *size_out = entry.FileSize;
+    }
+    return buffer;
+}
+
+static void load_drivers(void) {
+    if (g_is_iso) {
+        uint32_t lba, size;
+        if (iso_find_path(&g_iso, "/Kernel/Driver", &lba, &size) == 0)
+            iso_iterate_directory(&g_iso, lba, size, on_driver_found_iso);
+    } else {
+        FAT32_DIR_ENTRY dir;
+        if (fat32_find_path(&g_fat32, "/Kernel/Driver", &dir) == 0 && (dir.Attr & 0x10u))
+            fat32_iterate_directory(&g_fat32, entry_cluster(&dir), on_driver_found);
+    }
+}
+
 void bootmanager_bios_main(BIOS_BOOT_PARAMS *params) {
     if (!params || params->signature != BIOS_BOOT_PARAMS_SIGNATURE) {
-        for (;;) hal_cpu_halt();
+        bios_fail("bad boot parameters");
+    }
+    if (!cpu_has_long_mode()) {
+        bios_fail("this CPU has no 64-bit mode");
     }
 
-    g_bios_read_sector = (int (*)(uint32_t, uint32_t, uint32_t, void *))params->read_sector_ptr;
-    g_bios_enter_kernel = (void (*)(uint64_t, uint32_t, uint32_t))params->enter_kernel_ptr;
+    g_bios_read_sectors = (bios_read_sectors_fn)params->read_sectors_ptr;
+    g_e820 = (const E820_ENTRY *)(uintptr_t)(uint32_t)params->e820_map;
+    g_e820_count = params->e820_count;
+    init_heap();
+    if (g_heap_top == 0) {
+        bios_fail("the BIOS reports no usable memory");
+    }
 
-    int has_kernel = 0;
+    if (fat32_init(&g_fat32, params) != 0) {
+        if (iso_init(&g_iso, params->boot_drive) != 0) {
+            bios_fail("no FAT32 boot partition");
+        }
+        g_is_iso = 1;
+    }
+
     uint32_t kernel_size = 0;
-
-    BIOS_FAT32 fs;
-    BIOS_ISO9660 iso_fs;
-    int is_iso = 0;
-
-    if (fat32_init(&fs, params) == 0) {
-        if (fat32_read_file_to(&fs, "/Kernel/Kernel_Main.ELF",
-                (void *)(uintptr_t)BIOS_KERNEL_ELF_BUFFER, &kernel_size) == 0) {
-            has_kernel = 1;
-        } else if (fat32_read_file_to(&fs, "/Kernel/Kernel_Main.ELF",
-                (void *)(uintptr_t)BIOS_KERNEL_ELF_BUFFER, &kernel_size) == 0) {
-            has_kernel = 1;
-        }
+    void *kernel = load_file("/Kernel/Kernel_Main.ELF", &kernel_size);
+    if (!kernel) {
+        bios_fail("cannot read /Kernel/Kernel_Main.ELF");
     }
 
-    if (!has_kernel) {
-        if (iso_init(&iso_fs, params->boot_drive) == 0) {
-            if (iso_read_file_to(&iso_fs, "/Kernel/Kernel_Main.ELF",
-                    (void *)(uintptr_t)BIOS_KERNEL_ELF_BUFFER, &kernel_size) == 0) {
-                has_kernel = 1;
-                is_iso = 1;
-            }
-        }
-    }
-
-    if (!has_kernel) {
-        for (;;) hal_cpu_halt();
-    }
-
-    uint64_t entry = 0;
-    uint64_t virt_base = 0;
-    uint64_t slide = 0;
-    uint64_t phys_base = 0x18000000ULL + kaslr_random_below(704) * KASLR_IMAGE_ALIGN;
-    if (load_kernel_elf((void *)(uintptr_t)BIOS_KERNEL_ELF_BUFFER, kernel_size,
-                        phys_base, &entry, &virt_base, &slide) != 0) {
-        for (;;) hal_cpu_halt();
-    }
-
-    memset(&g_boot_info, 0, sizeof(g_boot_info));
-    g_boot_info.KaslrEnabled   = 1;
-    g_boot_info.KernelVirtBase = virt_base;
-    g_boot_info.KernelPhysBase = phys_base;
-    g_boot_info.KernelSlide    = slide;
+    g_boot_info.KaslrEnabled = 1;
     g_boot_info.FrameBufferBase = params->framebuffer_base;
     g_boot_info.FrameBufferSize = params->framebuffer_size;
     g_boot_info.HorizontalResolution = params->horizontal_resolution;
     g_boot_info.VerticalResolution = params->vertical_resolution;
     g_boot_info.PixelsPerScanLine = params->pixels_per_scan_line;
-    g_boot_info.PartitionStartLBA = is_iso ? 0 : fs.partition_lba;
-    
+    g_boot_info.PartitionStartLBA = g_is_iso ? 0 : g_fat32.partition_lba;
 
-    uint32_t rsdp_addr = 0;
+    uint32_t rsdp_addr = bios_scan_rsdp();
     uint8_t  rsdp_rev = 0;
     uint32_t rsdp_len = 0;
-    if (params->acpi_rsdp != 0 && params->acpi_rsdp <= 0xFFFFFFFFULL &&
-        bios_get_rsdp_info((uint32_t)params->acpi_rsdp, &rsdp_rev, &rsdp_len)) {
-        rsdp_addr = (uint32_t)params->acpi_rsdp;
-    } else {
-        rsdp_addr = bios_scan_rsdp();
-        if (rsdp_addr != 0) {
-            (void)bios_get_rsdp_info(rsdp_addr, &rsdp_rev, &rsdp_len);
-        }
+    if (rsdp_addr != 0) {
+        (void)bios_get_rsdp_info(rsdp_addr, &rsdp_rev, &rsdp_len);
     }
-
     g_boot_info.AcpiRsdpAddress = rsdp_addr;
-    g_boot_info.AcpiRsdpSize = rsdp_addr ? rsdp_len : 0u;
-    g_boot_info.AcpiRsdpRevision = rsdp_addr ? rsdp_rev : 0u;
-    g_boot_info.BootDriveType = BOOT_DRIVE_TYPE_IDE;
+    g_boot_info.AcpiRsdpSize = rsdp_len;
+    g_boot_info.AcpiRsdpRevision = rsdp_rev;
 
-    const BGRT_TABLE *bgrt_table =
-        (rsdp_addr != 0) ? bios_find_bgrt_table(rsdp_addr) : NULL;
+    /* int 13h does not say which kind of controller the disk is on, so the
+       kernel looks for the volume on all of them. */
+    g_boot_info.BootDriveType = BOOT_DRIVE_TYPE_UNKNOWN;
 
     const uint32_t BootBackground = 0x000000;
     FillScreen(BootBackground);
 
+    const BGRT_TABLE *bgrt_table =
+        (rsdp_addr != 0) ? bios_find_bgrt_table(rsdp_addr) : NULL;
     if (!DrawBgrtImage(bgrt_table, BootBackground)) {
-        if (is_iso) {
-            uint32_t lba, size;
-            if (iso_find_path(&iso_fs, "/BootManager/Resource/Images/BootLogo.bmp", &lba, &size) == 0) {
-                void *Buffer = bios_malloc(size);
-                if (Buffer) {
-                    if (iso_read_file_to(&iso_fs, "/BootManager/Resource/Images/BootLogo.bmp", Buffer, NULL) == 0)
-                        DrawBMPBuffer(Buffer, size, BootBackground);
-                    bios_free(Buffer);
-                }
-            }
-        } else {
-            DisplayBMP(&fs, BootBackground);
-        }
+        uint32_t size = 0;
+        void *logo = load_file("/BootManager/Resource/Images/BootLogo.bmp", &size);
+        DrawBMPBuffer(logo, size, BootBackground);
     }
 
-    char DisplayText[256] = {0};
-    AppendString(DisplayText, "CPU: Unknown | Maker: Unknown | Model: Unknown");
-
-    void *font_buffer = NULL;
     uint32_t font_size = 0;
-    
-    if (is_iso) {
-        uint32_t lba, size;
-        if (iso_find_path(&iso_fs, "/BootManager/Resource/Fonts/NotoSansJP-Regular.ttf", &lba, &size) == 0) {
-            font_size = size;
-            font_buffer = bios_malloc(font_size);
-            if (font_buffer) {
-                iso_read_file_to(&iso_fs, "/BootManager/Resource/Fonts/NotoSansJP-Regular.ttf", font_buffer, NULL);
-            }
-        }
-    } else {
-        FAT32_DIR_ENTRY font_entry;
-        if (fat32_find_path(&fs, "/BootManager/Resource/Fonts/NotoSansJP-Regular.ttf", &font_entry) == 0) {
-            font_size = font_entry.FileSize;
-            font_buffer = bios_malloc(font_size);
-            if (font_buffer) {
-                fat32_read_entry_to(&fs, &font_entry, font_buffer, NULL);
-            }
-        }
-    }
-
-    if (font_buffer) {
-        g_boot_info.FontDataAddress = (uint64_t)(UINTN)font_buffer;
+    void *font = load_file("/BootManager/Resource/Fonts/NotoSansJP-Regular.ttf", &font_size);
+    if (font) {
+        g_boot_info.FontDataAddress = (uint32_t)(uintptr_t)font;
         g_boot_info.FontDataSize = font_size;
-        DrawTextGraySmallCenterBottom(DisplayText, font_buffer, font_size, BootBackground);
+        DrawTextGraySmallCenterBottom("CPU: Unknown | Maker: Unknown | Model: Unknown",
+                                      font, font_size, BootBackground);
     }
 
-    if (is_iso) {
-        uint32_t lba, size;
-        if (iso_find_path(&iso_fs, "/Kernel/Driver", &lba, &size) == 0) {
-            iso_iterate_directory(&iso_fs, lba, size, on_driver_found_iso);
-        }
-    } else {
-        FAT32_DIR_ENTRY dir_entry;
-        if (fat32_find_path(&fs, "/Kernel/Driver", &dir_entry) == 0) {
-            if (dir_entry.Attr & 0x10u) {
-                fat32_iterate_directory(&fs, entry_cluster(&dir_entry), on_driver_found);
-            }
-        }
+    load_drivers();
+
+    /* The last allocation: the memory map and the place of the kernel image
+       depend on what the heap covers. */
+    const uint32_t pml4 = build_page_tables();
+    if (pml4 == 0) {
+        bios_fail("not enough memory");
+    }
+    build_memory_map(&g_boot_info);
+
+    uint64_t entry = 0;
+    if (load_kernel_elf(kernel, kernel_size, &entry, &g_boot_info.KernelPhysBase,
+                        &g_boot_info.KernelVirtBase, &g_boot_info.KernelSlide) != 0) {
+        bios_fail("cannot load the kernel image");
     }
 
-    build_memory_map(params, &g_boot_info);
-
-    g_bios_enter_kernel(entry, (uint32_t)(uintptr_t)&g_boot_info,
-                        (uint32_t)(uintptr_t)g_kernel_pdpt);
+    ((bios_enter_kernel_fn)params->enter_kernel_ptr)(
+        entry, (uint32_t)(uintptr_t)&g_boot_info, pml4);
 }
