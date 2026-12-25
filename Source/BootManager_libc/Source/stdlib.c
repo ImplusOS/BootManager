@@ -1,5 +1,5 @@
-#include "../include/stdlib.h"
-#include "../include/string.h"
+#include "../Include/stdlib.h"
+#include "../Include/string.h"
 
 static EFI_SYSTEM_TABLE *g_system_table;
 

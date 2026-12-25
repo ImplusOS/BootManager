@@ -1,7 +1,7 @@
-#include "ElfLoader.h"
+#include "ELFLoader.h"
 
-#include "../BootManager_libc/include/string.h"
-#include "../ElfDefs.h"
+#include "../BootManager_libc/Include/string.h"
+#include "../ELFDefs.h"
 
 #include <Library/UefiLib.h>
 

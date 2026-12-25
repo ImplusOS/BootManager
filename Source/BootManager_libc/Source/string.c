@@ -1,4 +1,4 @@
-#include "../include/string.h"
+#include "../Include/string.h"
 
 #define BM_LIBC_WEAK __attribute__((weak))
 

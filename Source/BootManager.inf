@@ -9,9 +9,9 @@
 [Sources]
   BootManager/Source/UEFI/BootManager_UEFI.c
   BootManager/Source/FAT32.c
-  BootManager/Source/BootManager_libc/source/stdlib.c
-  BootManager/Source/BootManager_libc/source/string.c
-  BootManager/Source/Core/ElfLoader.c
+  BootManager/Source/BootManager_libc/Source/stdlib.c
+  BootManager/Source/BootManager_libc/Source/string.c
+  BootManager/Source/Core/ELFLoader.c
   BootManager/Source/Core/KASLR_RNG.c
 
 [Sources.AARCH64]

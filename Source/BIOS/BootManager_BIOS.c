@@ -1,6 +1,6 @@
 #include "BIOS_Handoff.h"
-#include "../Bgrt.h"
-#include "../BootManager_libc/include/string.h"
+#include "../BGRT.h"
+#include "../BootManager_libc/Include/string.h"
 
 #include "../ISO9660.h"
 #include <stdint.h>
@@ -9,7 +9,7 @@
 #define SECTOR_SIZE 512u
 #define ISO_SECTOR_SIZE 2048u
 #include "../BootInfo.h"
-#include "../ElfDefs.h"
+#include "../ELFDefs.h"
 #include "../Core/KASLR_RNG.h"
 
 #define PAGE_SIZE 4096u

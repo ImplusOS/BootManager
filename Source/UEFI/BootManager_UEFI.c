@@ -10,10 +10,10 @@
 #include <Protocol/Rng.h>
 #include <Library/DevicePathLib.h>
 #include <Guid/FileInfo.h>
-#include "../BootManager_libc/include/string.h"
-#include "../BootManager_libc/include/stdlib.h"
+#include "../BootManager_libc/Include/string.h"
+#include "../BootManager_libc/Include/stdlib.h"
 #include "../Handoff.h"
-#include "../Bgrt.h"
+#include "../BGRT.h"
 #include "../Math.h"
 
 #define STB_TRUETYPE_IMPLEMENTATION
@@ -69,8 +69,8 @@
 
 #include "../ISO9660.h"
 #include "../BootInfo.h"
-#include "../ElfDefs.h"
-#include "../Core/ElfLoader.h"
+#include "../ELFDefs.h"
+#include "../Core/ELFLoader.h"
 #include "../Core/KASLR_RNG.h"
 #include <stdarg.h>
 
