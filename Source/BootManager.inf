@@ -8,7 +8,7 @@
 
 [Sources]
   BootManager/Source/UEFI/BootManager_UEFI.c
-  BootManager/Source/FAT32.c
+  BootManager/Source/FileSystem/FAT32.c
   BootManager/Source/BootManager_libc/Source/stdlib.c
   BootManager/Source/BootManager_libc/Source/string.c
   BootManager/Source/Core/ELFLoader.c
